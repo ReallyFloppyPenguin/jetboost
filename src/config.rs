@@ -9,6 +9,9 @@ pub struct AgentPreset {
     /// Used when a task prompt is given. `{prompt}` is replaced with the shell-quoted prompt.
     #[serde(default)]
     pub prompt_template: String,
+    /// Used to reopen a paused agent with its conversation (e.g. `claude --continue`). Empty = `command`.
+    #[serde(default)]
+    pub resume_command: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -26,6 +29,15 @@ pub struct Config {
     pub font_size: f32,
     /// Where new worktrees are created: <workspace_dir>/<repo>/<branch>
     pub workspace_dir: PathBuf,
+    /// Where cloned and newly created projects go.
+    pub projects_dir: PathBuf,
+    /// Close an idle agent's terminal after this many minutes (0 = never). It reopens with its
+    /// conversation when you come back. Agents running background jobs are never paused.
+    pub pause_after_min: u32,
+    /// Harness for the head agent: "auto" or a command name such as "claude".
+    pub head_harness: String,
+    /// Whether we've already asked about starring Jetboost on GitHub.
+    pub star_asked: bool,
     /// Command used for "Open in editor", receives the worktree path as its argument.
     pub editor: String,
     /// Ask the OS for attention when an agent finishes while the window is unfocused.
@@ -33,8 +45,13 @@ pub struct Config {
     pub scrollback: usize,
 }
 
-fn preset(name: &str, command: &str, prompt_template: &str) -> AgentPreset {
-    AgentPreset { name: name.into(), command: command.into(), prompt_template: prompt_template.into() }
+fn preset(name: &str, command: &str, prompt_template: &str, resume: &str) -> AgentPreset {
+    AgentPreset {
+        name: name.into(),
+        command: command.into(),
+        prompt_template: prompt_template.into(),
+        resume_command: resume.into(),
+    }
 }
 
 impl Default for Config {
@@ -42,16 +59,20 @@ impl Default for Config {
         Self {
             repos: vec![],
             agents: vec![
-                preset("Claude", "claude", "claude {prompt}"),
-                preset("Codex", "codex", "codex {prompt}"),
-                preset("Gemini", "gemini", "gemini -i {prompt}"),
-                preset("OpenCode", "opencode", "opencode --prompt {prompt}"),
-                preset("Aider", "aider", "aider --message {prompt}"),
-                preset("Shell", "", ""),
+                preset("Claude", "claude", "claude {prompt}", "claude --continue"),
+                preset("Codex", "codex", "codex {prompt}", "codex resume --last"),
+                preset("Gemini", "gemini", "gemini -i {prompt}", ""),
+                preset("OpenCode", "opencode", "opencode --prompt {prompt}", ""),
+                preset("Aider", "aider", "aider --message {prompt}", "aider --restore-chat-history"),
+                preset("Shell", "", "", ""),
             ],
             shell: String::new(),
             font_size: 13.5,
             workspace_dir: dirs::home_dir().unwrap_or_default().join("jetboost-workspaces"),
+            projects_dir: dirs::home_dir().unwrap_or_default().join("jetboost-projects"),
+            pause_after_min: 15,
+            head_harness: "auto".into(),
+            star_asked: false,
             editor: "code".into(),
             notify: true,
             scrollback: 10_000,
@@ -59,8 +80,13 @@ impl Default for Config {
     }
 }
 
+/// Jetboost's own folder: config, session, control-channel file, head agent's home.
+pub fn dir() -> PathBuf {
+    dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("jetboost")
+}
+
 fn path() -> Option<PathBuf> {
-    Some(dirs::config_dir()?.join("jetboost").join("config.json"))
+    Some(dir().join("config.json"))
 }
 
 impl Config {
@@ -85,6 +111,10 @@ impl Config {
         }
     }
 
+    pub fn agent(&self, name: &str) -> Option<&AgentPreset> {
+        self.agents.iter().find(|a| a.name == name)
+    }
+
     pub fn shell(&self) -> String {
         if !self.shell.trim().is_empty() {
             return self.shell.trim().to_string();
@@ -92,7 +122,10 @@ impl Config {
         if cfg!(windows) {
             "powershell.exe".into()
         } else {
-            std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())
+            // apps started from Finder or a desktop menu may have no $SHELL
+            std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| {
+                if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/bash" }.into()
+            })
         }
     }
 }

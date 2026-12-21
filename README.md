@@ -1,6 +1,8 @@
+<img src="packaging/icon-256.png" width="72" alt="Jetboost logo">
+
 # Jetboost: lightweight Agent Development Environment (ADE) in Rust
 
-[![build](https://github.com/ReallyFloppyPenguin/jetboost/actions/workflows/release.yml/badge.svg)](https://github.com/ReallyFloppyPenguin/jetboost/actions/workflows/release.yml)
+[![ci](https://github.com/ReallyFloppyPenguin/jetboost/actions/workflows/ci.yml/badge.svg)](https://github.com/ReallyFloppyPenguin/jetboost/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20macOS-informational)
 
@@ -14,17 +16,49 @@ It has no Electron, no webview and no Node runtime. It's a single **6 MB binary*
 
 ![Jetboost agent development environment: repositories and git worktrees in the sidebar, agent terminals, git changes panel](docs/screenshot.png)
 
+## Install
+
+Download the file for your computer from the [latest release](https://github.com/ReallyFloppyPenguin/jetboost/releases/latest):
+
+| Your computer | File |
+|---|---|
+| Windows 10 / 11 (64-bit) | `Jetboost-…-windows-x64-setup.exe` (installs for you only, no admin needed) |
+| macOS 11+ (Apple silicon and Intel) | `Jetboost-…-macos-universal.dmg` |
+| Debian, Ubuntu, Mint | `jetboost_…_amd64.deb`: `sudo apt install ./jetboost_…_amd64.deb` |
+| Any Linux (x64) | `Jetboost-…-linux-x64.AppImage`: `chmod +x` it, then run it |
+
+Or build it yourself: `cargo install --git https://github.com/ReallyFloppyPenguin/jetboost`.
+
+The builds aren't signed yet. On Windows, SmartScreen may need *More info → Run anyway*. On macOS, right-click the app and choose Open the first time.
+
 ## Features
 
-- **Repos → worktrees sidebar.** Add any git repo and every worktree shows up with a live status dot:
-  🟢 working · 🟡 finished, needs you · 🔵 idle · ⚪ exited.
-- **One-click worktrees.** Pick a branch and an optional base, choose an agent and an optional task prompt. Jetboost runs `git worktree add` and starts the agent with the task.
-- **Built-in terminals.** Real PTYs on every OS (ConPTY on Windows), 256-colour and truecolor, scrollback, mouse selection and copy, bracketed paste. They answer cursor and device queries, so TUI agents start up properly.
-- **Multiple agents per worktree** as tabs.
-- **Changes panel.** Live `git status` plus a coloured diff for the selected worktree.
-- **Attention tracking.** When an agent goes quiet in the background, its worktree turns amber, the window title shows `N working, M waiting`, and the OS taskbar/dock flashes.
-- **Configurable agent presets** (command, plus a template used when a task is given). You can also set the shell, font size, worktree folder and editor.
-- Open a worktree in your editor (`code` by default) or the file manager. Remove worktrees, optionally deleting the branch too.
+- **Projects → worktrees sidebar.** Every project's git worktrees, each with a live status: a solid dot while an agent works, a ring when one finished or needs you, a pause sign when it's paused.
+- **One-click worktrees.** Pick a branch, an agent and an optional task. Jetboost runs `git worktree add` and starts the agent on the task.
+- **Notifications.** A native desktop notification when an agent finishes or asks a question (it recognises permission prompts, and agents that send OSC 9/777 notifications or a bell), plus `N working, M waiting` in the window title.
+- **Board.** Pin agents from any project and see them side by side (Ctrl/Cmd+Shift+B).
+- **Pause and resume.** An agent idle for 15 minutes (configurable) has its terminal closed to free memory, unless it's running background jobs such as a dev server or test watcher. Open its project again and it comes back with its conversation (`claude --continue`, `codex resume --last`). Agents you had open come back after a restart too.
+- **Head agent.** An agent that manages Jetboost, running on whichever harness you have installed (Claude Code, Codex, Gemini CLI or OpenCode). Ask it to "make sure my agents keep working", "create a new project", or "clone my repo and start an agent on it". It drives Jetboost through `jetboost ctl`.
+- **Projects folder, like Orca.** Open any repository, create a new one, or clone from your GitHub account (through the `gh` CLI) into your projects folder.
+- **Built-in terminals.** Real PTYs on every OS (ConPTY on Windows), truecolor, scrollback, selection and copy, bracketed paste, and replies to terminal queries, so TUI agents work properly.
+- **Changes panel.** Live `git status` and the diff for the selected worktree.
+- **Settings page** for folders, agent presets (command, task template, resume command), pause timeout, notifications, shell, font and editor.
+
+## `jetboost ctl`
+
+The running app can be driven from any terminal. This is what the head agent uses, and it works in your scripts too.
+
+```sh
+jetboost ctl status                      # every agent: id, state, idle time, project, branch
+jetboost ctl start acme-api Claude --branch fix/login --task "fix the login redirect"
+jetboost ctl wait 600                    # block until an agent finishes or needs input
+jetboost ctl read 3 40                   # last 40 lines of agent 3's screen
+jetboost ctl send 3 "yes, run the tests"
+jetboost ctl clone ReallyFloppyPenguin/jetboost
+jetboost ctl help                        # everything else
+```
+
+It talks to the app over a localhost socket. A random token in a file only you can read authorises each request.
 
 ## Shortcuts
 
@@ -33,34 +67,32 @@ It has no Electron, no webview and no Node runtime. It's a single **6 MB binary*
 | New shell tab | Ctrl+Shift+T | Cmd+Shift+T |
 | Close tab | Ctrl+Shift+W | Cmd+Shift+W |
 | New worktree | Ctrl+Shift+N | Cmd+Shift+N |
+| Board | Ctrl+Shift+B | Cmd+Shift+B |
 | Toggle changes panel | Ctrl+Shift+D | Cmd+Shift+D |
 | Copy selection / interrupt | Ctrl+C (copies when text is selected, otherwise sends ^C) | Cmd+C |
 | Paste | Ctrl+V / Ctrl+Shift+V | Cmd+V |
-| Newline in agent prompt | Shift+Enter | Shift+Enter |
 
 ## Build
 
 ```sh
 # once: install Rust (https://rustup.rs)
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-
 cargo build --release
-./target/release/jetboost ~/code/my-project   # optional path opens that repo
+./target/release/jetboost ~/code/my-project   # optional path opens that project
 ```
 
-Requirements: `git` on your PATH. On Linux you need an X11 or Wayland session; the build needs no system `-dev` packages, because winit loads the display libraries at runtime.
-`.github/workflows/release.yml` builds release binaries for Linux x86_64, Windows x86_64 and macOS (arm64 and x86_64). Push a `v*` tag to publish them.
+Jetboost needs `git` on your PATH, and `gh` to clone from GitHub. On Linux it runs on X11 or Wayland.
+Releases are built by `.github/workflows/release.yml`: push a `v*` tag matching the version in `Cargo.toml`, and it builds, packages (`packaging/package.sh`), smoke-tests and publishes every installer.
 
 ## Where things live
 
-- Config: `~/.config/jetboost/config.json` (Linux), `%APPDATA%\jetboost\config.json` (Windows), `~/Library/Application Support/jetboost/config.json` (macOS)
-- New worktrees: `~/jetboost-workspaces/<repo>/<branch>` (you can change this in Settings)
-- Every terminal gets `JETBOOST_WORKTREE=<path>` in its environment.
+- Config, session and the head agent's folder: `~/.config/jetboost/` (Linux), `%APPDATA%\jetboost\` (Windows), `~/Library/Application Support/jetboost/` (macOS)
+- Projects you create or clone: `~/jetboost-projects/` · new worktrees: `~/jetboost-workspaces/<project>/<branch>` (both can be changed in Settings)
+- Every terminal gets `JETBOOST_WORKTREE=<path>` and can run `jetboost ctl`.
 
 ## Design notes
 
-- **Dependencies:** `eframe` (with accesskit and persistence turned off), `portable-pty`, `vt100`, `serde`/`serde_json` and `dirs`. Git goes through the `git` CLI, not libgit2.
-- **Threads:** each terminal has one reader thread that parses into a `vt100` screen. The UI thread only paints, and repaints only on output or about once a second when idle.
+- **Dependencies:** `eframe` (accesskit and persistence off), `portable-pty`, `vt100`, `serde`/`serde_json` and `dirs`. Git and GitHub go through the `git` and `gh` CLIs; notifications through the OS's own notifier.
+- **Threads:** one reader thread per terminal parses into a `vt100` screen. The UI thread only paints, and repaints on output or every 10 seconds when idle.
 - **Release profile:** fat LTO, one codegen unit, `panic=abort`, stripped.
 
 ## Why git worktrees for AI agents?

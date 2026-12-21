@@ -19,7 +19,8 @@
 <meta name="twitter:title" content="Jetboost: lightweight Agent Development Environment">
 <meta name="twitter:description" content="Run Claude Code, Codex and Gemini CLI side by side in isolated git worktrees. Native Rust, no Electron.">
 <meta name="twitter:image" content="https://reallyfloppypenguin.github.io/jetboost/screenshot.png">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E%3Crect width=%2732%27 height=%2732%27 rx=%277%27 fill=%27%23fff%27/%3E%3Cpath d=%27M19 8v11a5 5 0 0 1-10 0%27 fill=%27none%27 stroke=%27%23000%27 stroke-width=%273.5%27 stroke-linecap=%27round%27/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 64 64%27%3E%3Crect width=%2764%27 height=%2764%27 rx=%2714%27 fill=%27%23000%27/%3E%3Cg transform=%27translate(11 6) scale(.84)%27 fill=%27none%27 stroke=%27%23fff%27 stroke-width=%275.4%27 stroke-linecap=%27round%27%3E%3Cpath d=%27M44 6V40A18 18 0 0 1 8 40%27/%3E%3Cpath d=%27M37 13V40A11 11 0 0 1 15 40%27/%3E%3Cpath d=%27M30 20V40A4 4 0 0 1 22 40%27/%3E%3C/g%3E%3C/svg%3E">
+<link rel="apple-touch-icon" href="icon.png">
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
@@ -51,6 +52,10 @@
       "acceptedAnswer": { "@type": "Answer", "text": "Each worktree is a separate checkout on its own branch, so parallel agents never overwrite each other's files. You review and merge each branch independently." } },
     { "@type": "Question", "name": "How is Jetboost different from Electron-based ADEs?",
       "acceptedAnswer": { "@type": "Answer", "text": "Jetboost is a single native Rust binary with a GPU-rendered UI. There is no browser engine or Node runtime, so it starts instantly and uses a fraction of the memory." } },
+    { "@type": "Question", "name": "What is the head agent?",
+      "acceptedAnswer": { "@type": "Answer", "text": "An agent that manages Jetboost for you. It runs on whichever coding agent you have installed (Claude Code, Codex, Gemini CLI or OpenCode) and drives Jetboost through the jetboost ctl command: it can answer routine questions from your other agents, tell you about risky ones, start agents in new worktrees, create projects and clone your GitHub repositories." } },
+    { "@type": "Question", "name": "Does Jetboost close agents I'm not using?",
+      "acceptedAnswer": { "@type": "Answer", "text": "After an agent sits idle for a while (15 minutes by default, configurable), Jetboost closes its terminal to free memory, but only if it isn't running background jobs such as a dev server. When you open that project again, the agent reopens and continues its conversation." } },
     { "@type": "Question", "name": "Is Jetboost free?",
       "acceptedAnswer": { "@type": "Answer", "text": "Yes. Jetboost is free and open source under the MIT license." } }
   ]
@@ -74,7 +79,8 @@
   .wrap { max-width:960px; margin:0 auto; padding:0 24px; }
 
   nav { display:flex; align-items:center; justify-content:space-between; height:64px; }
-  .brand { font:600 17px var(--sans); letter-spacing:-.01em; text-decoration:none; }
+  .brand { font:600 17px var(--sans); letter-spacing:-.01em; text-decoration:none; display:inline-flex; align-items:center; gap:10px; }
+  .brand svg { width:22px; height:22px; }
   nav .links { display:flex; gap:24px; font-size:14px; }
   nav .links a { color:var(--muted); text-decoration:none; transition:color .2s; display:inline-flex; align-items:center; gap:6px; min-height:44px; }
   nav .links a:hover { color:var(--fg); }
@@ -88,6 +94,7 @@
   .btn:hover { border-color:var(--muted); }
   .btn.primary { background:var(--accent); border-color:var(--accent); color:var(--on-accent); }
   .btn.primary:hover { background:#E5E5E5; border-color:#E5E5E5; }
+  .platforms { margin:14px 0 0; color:var(--muted); font-size:14px; }
   .install { margin:28px auto 0; display:inline-flex; align-items:center; gap:12px; font:400 13.5px var(--mono); color:var(--muted); background:var(--surface); border:1px solid var(--line); border-radius:8px; padding:6px 6px 6px 16px; max-width:100%; }
   .install code { white-space:nowrap; overflow:auto; }
   .install code b { color:var(--muted); font-weight:400; }
@@ -98,7 +105,8 @@
 
   .benefits { display:grid; grid-template-columns:repeat(3,1fr); border-top:1px solid var(--line); }
   .benefits div { padding:32px 28px 32px 0; }
-  .benefits div + div { padding-left:28px; border-left:1px solid var(--line); }
+  .benefits div:not(:nth-child(3n+1)) { padding-left:28px; border-left:1px solid var(--line); }
+  .benefits div:nth-child(n+4) { border-top:1px solid var(--line); }
   .benefits h2 { font-size:1rem; font-weight:600; margin:0 0 8px; }
   .benefits p { margin:0; color:var(--muted); font-size:15px; }
   .specs { display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); column-gap:24px; border-top:1px solid var(--line); border-bottom:1px solid var(--line); margin:0 0 96px; }
@@ -120,7 +128,7 @@
   @media (max-width:720px) {
     .hero { padding:64px 0 40px; }
     .benefits { grid-template-columns:1fr; }
-    .benefits div, .benefits div + div { padding:24px 0; border-left:0; border-top:1px solid var(--line); }
+    .benefits div, .benefits div:not(:nth-child(3n+1)) { padding:24px 0; border-left:0; border-top:1px solid var(--line); }
     .benefits div:first-child { border-top:0; }
     .shot { margin-bottom:64px; }
   }
@@ -130,7 +138,7 @@
 <body>
 <div class="wrap">
   <nav aria-label="Main">
-    <a class="brand" href="./">Jetboost</a>
+    <a class="brand" href="./"><svg viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="5" stroke-linecap="round" aria-hidden="true"><path d="M44 6V40A18 18 0 0 1 8 40"/><path d="M37 13V40A11 11 0 0 1 15 40"/><path d="M30 20V40A4 4 0 0 1 22 40"/></svg>Jetboost</a>
     <div class="links">
       <a href="#faq">FAQ</a>
       <a href="https://github.com/ReallyFloppyPenguin/jetboost">
@@ -148,6 +156,7 @@
       <a class="btn primary" href="https://github.com/ReallyFloppyPenguin/jetboost/releases/latest">Download Jetboost</a>
       <a class="btn" href="https://github.com/ReallyFloppyPenguin/jetboost">View source</a>
     </div>
+    <p class="platforms">Windows installer · macOS universal .dmg · .deb and AppImage for Linux</p>
     <div class="install">
       <code id="cmd"><b>$</b> cargo install --git https://github.com/ReallyFloppyPenguin/jetboost</code>
       <button class="copy" type="button" data-copy="cargo install --git https://github.com/ReallyFloppyPenguin/jetboost" aria-label="Copy install command">Copy</button>
@@ -158,7 +167,10 @@
 
   <section class="benefits" aria-label="Benefits">
     <div><h2>One worktree per agent</h2><p>Pick a branch and a task. Jetboost creates the worktree and starts the agent, so agents never touch each other's files.</p></div>
-    <div><h2>See who needs you</h2><p>Every worktree shows a live status: working, waiting or idle. The taskbar flashes when an agent finishes.</p></div>
+    <div><h2>Notified when it matters</h2><p>A desktop notification when an agent finishes or asks a question, even when Jetboost is in the background.</p></div>
+    <div><h2>Side by side</h2><p>Pin agents from any project to the Board and watch them work next to each other.</p></div>
+    <div><h2>A head agent</h2><p>Ask it to keep your agents working, start new projects, or clone your GitHub repos. It runs on the agent you already have installed.</p></div>
+    <div><h2>Pause and resume</h2><p>Idle agents are paused to free memory, unless they run background jobs. Open the project again and they come back with their conversation.</p></div>
     <div><h2>Review in place</h2><p>Each worktree has its live git status and diff next to the agent's terminal.</p></div>
   </section>
 
@@ -175,6 +187,8 @@
     <details><summary>Which AI coding agents does Jetboost support?</summary><p>Any agent with a command-line interface. Claude Code, Codex, Gemini CLI, OpenCode and Aider come preconfigured, and you can add your own in Settings.</p></details>
     <details><summary>Why use git worktrees for AI agents?</summary><p>Each worktree is a separate checkout on its own branch, so parallel agents never overwrite each other's files. You review and merge each branch independently.</p></details>
     <details><summary>How is Jetboost different from Electron-based ADEs?</summary><p>Jetboost is a single native Rust binary with a GPU-rendered UI. There is no browser engine or Node runtime, so it starts instantly and uses a fraction of the memory.</p></details>
+    <details><summary>What is the head agent?</summary><p>An agent that manages Jetboost for you. It runs on whichever coding agent you have installed (Claude Code, Codex, Gemini CLI or OpenCode) and drives Jetboost through the <code>jetboost ctl</code> command: it can answer routine questions from your other agents, tell you about risky ones, start agents in new worktrees, create projects and clone your GitHub repositories.</p></details>
+    <details><summary>Does Jetboost close agents I'm not using?</summary><p>After an agent sits idle for a while (15 minutes by default, configurable), Jetboost closes its terminal to free memory, but only if it isn't running background jobs such as a dev server. When you open that project again, the agent reopens and continues its conversation.</p></details>
     <details><summary>Is Jetboost free?</summary><p>Yes. Jetboost is free and open source under the MIT license.</p></details>
   </section>
 

@@ -20,12 +20,20 @@ pub struct FileChange {
     pub path: String,
 }
 
+/// Everything background threads report to the UI thread.
 pub enum GitMsg {
     Worktrees { repo: PathBuf, result: Result<Vec<Worktree>, String> },
     Status { wt: PathBuf, branch_line: String, files: Vec<FileChange> },
     Diff { wt: PathBuf, file: String, text: String },
-    Created { repo: PathBuf, path: PathBuf, launch: Option<(usize, String)> },
+    /// launch = (agent preset name, task)
+    Created { repo: PathBuf, path: PathBuf, launch: Option<(String, String)>, reply: Option<Sender<String>> },
     Removed { repo: PathBuf, path: PathBuf },
+    ProjectAdded { path: PathBuf, reply: Option<Sender<String>> },
+    Repos(Result<Vec<crate::github::GhRepo>, String>),
+    Harnesses(Vec<String>),
+    PauseCheck { id: u64, busy: bool },
+    AskStar,
+    Info(String),
     Error(String),
 }
 
@@ -159,7 +167,8 @@ pub struct CreateReq {
     pub branch: String,
     pub base: String,
     pub dest: PathBuf,
-    pub launch: Option<(usize, String)>,
+    pub launch: Option<(String, String)>,
+    pub reply: Option<Sender<String>>,
 }
 
 pub fn create_worktree(req: CreateReq, tx: Sender<GitMsg>, ctx: eframe::egui::Context) {
@@ -176,8 +185,47 @@ pub fn create_worktree(req: CreateReq, tx: Sender<GitMsg>, ctx: eframe::egui::Co
             git(&req.repo, &["worktree", "add", "-b", &req.branch, &dest, base])
         };
         let msg = match res {
-            Ok(_) => GitMsg::Created { repo: req.repo, path: req.dest, launch: req.launch },
-            Err(e) => GitMsg::Error(format!("Could not create worktree: {e}")),
+            Ok(_) => GitMsg::Created { repo: req.repo, path: req.dest, launch: req.launch, reply: req.reply },
+            Err(e) => {
+                if let Some(r) = &req.reply {
+                    let _ = r.send(format!("error: could not create worktree: {e}"));
+                }
+                GitMsg::Error(format!("Could not create worktree: {e}"))
+            }
+        };
+        let _ = tx.send(msg);
+        ctx.request_repaint();
+    });
+}
+
+/// Create an empty project (git init + an initial commit, so worktrees can branch from it).
+pub fn new_project(dir: PathBuf, reply: Option<Sender<String>>, tx: Sender<GitMsg>, ctx: eframe::egui::Context) {
+    spawn(move || {
+        let res = (|| {
+            if dir.exists() && std::fs::read_dir(&dir).map(|mut d| d.next().is_some()).unwrap_or(false) {
+                return Err(format!("{} already exists and is not empty", dir.display()));
+            }
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            git(&dir, &["init", "-b", "main"])?;
+            let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            std::fs::write(dir.join("README.md"), format!("# {name}\n")).map_err(|e| e.to_string())?;
+            git(&dir, &["add", "README.md"])?;
+            // without a git identity there's no first commit; the project is still usable
+            Ok(git(&dir, &["commit", "-m", "Initial commit"]).is_ok())
+        })();
+        let msg = match res {
+            Ok(committed) => {
+                if !committed {
+                    let _ = tx.send(GitMsg::Info("Created the project without a first commit: set git user.name and user.email to commit".into()));
+                }
+                GitMsg::ProjectAdded { path: dir, reply }
+            }
+            Err(e) => {
+                if let Some(r) = reply {
+                    let _ = r.send(format!("error: {e}"));
+                }
+                GitMsg::Error(format!("Could not create project: {e}"))
+            }
         };
         let _ = tx.send(msg);
         ctx.request_repaint();

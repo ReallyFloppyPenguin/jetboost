@@ -1,41 +1,94 @@
-name: build
+name: release
 
+# Push a tag like v0.2.0 to build Jetboost for every platform and publish a GitHub release.
+# Run it by hand (Actions → release → Run workflow) to build without publishing.
 on:
   push:
-    branches: [main]
     tags: ["v*"]
-  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
+    name: build (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, bin: jetboost, name: jetboost-linux-x86_64 }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc, bin: jetboost.exe, name: jetboost-windows-x86_64.exe }
-          - { os: macos-latest, target: aarch64-apple-darwin, bin: jetboost, name: jetboost-macos-arm64 }
-          - { os: macos-13, target: x86_64-apple-darwin, bin: jetboost, name: jetboost-macos-x86_64 }
+        os: [ubuntu-22.04, windows-latest, macos-latest]   # ubuntu-22.04: older glibc, runs on more distros
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - name: Linux deps
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libgl1-mesa-dev
-      - run: cargo build --release --target ${{ matrix.target }}
-      - name: Rename
+      - name: Packaging tools
         shell: bash
-        run: cp target/${{ matrix.target }}/release/${{ matrix.bin }} ${{ matrix.name }}
+        run: |
+          case "$RUNNER_OS" in
+            Linux)   sudo apt-get update -qq && sudo apt-get install -y -qq libxkbcommon-dev libwayland-dev libx11-dev libgl1-mesa-dev dpkg-dev file xvfb libgl1-mesa-dri ;;
+            Windows) command -v iscc || test -f "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" || choco install innosetup -y --no-progress ;;
+          esac
+      - name: Build and package
+        id: package
+        shell: bash
+        run: packaging/package.sh
+      - name: Smoke test the packages
+        shell: bash
+        run: |
+          command -v timeout >/dev/null || timeout() { perl -e 'alarm shift; exec @ARGV' "$@"; }   # macOS has no timeout
+          check() {   # the binary answers on the command line
+            "$1" --version | grep -q "^jetboost ${{ steps.package.outputs.version }}"
+            "$1" ctl help | grep -q "usage: jetboost ctl"
+          }
+          case "$RUNNER_OS" in
+            Linux)
+              A=$(ls dist/*.AppImage); chmod +x "$A"
+              APPIMAGE_EXTRACT_AND_RUN=1 check "$A"
+              sudo apt-get install -y -qq ./dist/jetboost_*.deb
+              check jetboost
+              test -f /usr/share/applications/io.github.reallyfloppypenguin.jetboost.desktop
+              # the window opens and stays up (timeout's 124 = still running when killed)
+              set +e; xvfb-run -a timeout 10 jetboost; code=$?; set -e
+              test $code -eq 124 ;;
+            Windows)
+              S=$(ls dist/*-setup.exe)
+              timeout 600 "$S" //VERYSILENT //SUPPRESSMSGBOXES //NORESTART //CURRENTUSER
+              check "$LOCALAPPDATA/Programs/Jetboost/jetboost.exe" ;;
+            macOS)
+              D=$(ls dist/*.dmg); hdiutil attach "$D" -mountpoint /tmp/jdmg -nobrowse -quiet
+              check /tmp/jdmg/Jetboost.app/Contents/MacOS/jetboost
+              lipo -archs /tmp/jdmg/Jetboost.app/Contents/MacOS/jetboost | grep -q "x86_64 arm64"
+              codesign --verify /tmp/jdmg/Jetboost.app
+              hdiutil detach /tmp/jdmg -quiet ;;
+          esac
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.name }}
-          path: ${{ matrix.name }}
-      - name: Release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
+          name: jetboost-${{ matrix.os }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
         with:
-          files: ${{ matrix.name }}
+          path: assets
+          merge-multiple: true
+      - name: The tag matches the app's version
+        run: |
+          v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          test "v$v" = "${{ github.ref_name }}" || { echo "tag ${{ github.ref_name }} != version $v in Cargo.toml"; exit 1; }
+      - name: Checksums
+        run: cd assets && sha256sum Jetboost-* jetboost_* > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          ls -la assets
+          gh release create "$TAG" assets/* --title "Jetboost $TAG" --notes-file packaging/release-notes.md

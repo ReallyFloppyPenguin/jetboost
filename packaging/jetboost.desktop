@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Jetboost
+GenericName=Agent Development Environment
+Comment=Run AI coding agents in parallel git worktrees
+Exec=jetboost %F
+Icon=jetboost
+Terminal=false
+Categories=Development;IDE;
+Keywords=agent;ai;claude;codex;gemini;git;worktree;terminal;
+StartupWMClass=jetboost

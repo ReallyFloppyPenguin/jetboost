@@ -30,6 +30,12 @@ pub struct Terminal {
     pub id: u64,
     pub wt: PathBuf,
     pub title: String,
+    pub preset: Option<String>,
+    pub kind: Kind,
+    /// the command line the agent was started with (used to tell its own helpers from jobs)
+    pub command: Option<String>,
+    notice: Arc<Mutex<Option<String>>>,
+    run_start: u64,
     parser: Arc<Mutex<vt100::Parser>>,
     writer: Writer,
     master: Box<dyn MasterPty + Send>,
@@ -38,17 +44,38 @@ pub struct Terminal {
     last_input: u64,
     eof: Arc<AtomicBool>,
     exited: bool,
-    /// set when the agent goes Working -> Idle while not being looked at
-    pub attention: bool,
+    /// set when the agent goes quiet (or asks for input) while not being looked at
+    pub attention: Option<Attention>,
+    /// the agent asked a question and nobody has typed anything since
+    pub asking: bool,
+    /// prompt lines that were on screen when input was last sent (already answered)
+    answered: Vec<String>,
     was_working: bool,
     size: (u16, u16),
     sel: Option<((u16, u16), (u16, u16))>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Agent,
+    Shell,
+    Head,
+}
+
+/// What the agent did when it went quiet.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Attention {
+    Done,
+    NeedsInput,
 }
 
 pub struct SpawnSpec {
     pub id: u64,
     pub wt: PathBuf,
     pub title: String,
+    pub preset: Option<String>,
+    pub kind: Kind,
+    pub env: Vec<(String, String)>,
     pub shell: String,
     /// None = interactive shell; Some(cmd) = run cmd, then drop into a shell
     pub command: Option<String>,
@@ -68,16 +95,26 @@ impl Terminal {
                 cmd.args(["-NoLogo", "-NoExit", "-Command", c]);
             } else {
                 // -i loads the user's rc file (nvm, PATH tweaks...) so agents installed there resolve.
-                let script = format!("{c}; exec {}", spec.shell);
+                let script = format!("{c}; exec {}{}", spec.shell, if cfg!(target_os = "macos") { " -l" } else { "" });
+                if cfg!(target_os = "macos") {
+                    // like Terminal.app: a login shell, so ~/.zprofile (Homebrew's PATH) is read too
+                    cmd.arg("-l");
+                }
                 cmd.args(["-i", "-c", script.as_str()]);
             }
         } else if cfg!(windows) {
             cmd.arg("-NoLogo");
+        } else if cfg!(target_os = "macos") {
+            cmd.arg("-l");
         }
         cmd.cwd(&spec.wt);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("JETBOOST_WORKTREE", &spec.wt);
+        cmd.env("TERM_PROGRAM", "Jetboost");
+        for (k, v) in &spec.env {
+            cmd.env(k, v);
+        }
 
         let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
         drop(pair.slave);
@@ -87,9 +124,11 @@ impl Terminal {
         let parser = Arc::new(Mutex::new(vt100::Parser::new(size.rows, size.cols, spec.scrollback)));
         let last_output = Arc::new(AtomicU64::new(now_ms()));
         let eof = Arc::new(AtomicBool::new(false));
+        let notice: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
         {
-            let (parser, writer, last_output, eof) = (parser.clone(), writer.clone(), last_output.clone(), eof.clone());
+            let (parser, writer, last_output, eof, notice) =
+                (parser.clone(), writer.clone(), last_output.clone(), eof.clone(), notice.clone());
             std::thread::Builder::new()
                 .name(format!("pty-{}", spec.id))
                 .spawn(move || {
@@ -98,10 +137,13 @@ impl Terminal {
                         match reader.read(&mut buf) {
                             Ok(0) | Err(_) => break,
                             Ok(n) => {
-                                let replies = {
+                                let (replies, note) = {
                                     let mut p = parser.lock().unwrap();
                                     feed(&mut p, &buf[..n])
                                 };
+                                if let Some(note) = note {
+                                    *notice.lock().unwrap() = Some(note);
+                                }
                                 if !replies.is_empty() {
                                     let mut w = writer.lock().unwrap();
                                     let _ = w.write_all(&replies);
@@ -122,6 +164,11 @@ impl Terminal {
             id: spec.id,
             wt: spec.wt,
             title: spec.title,
+            preset: spec.preset,
+            kind: spec.kind,
+            command: spec.command,
+            notice,
+            run_start: 0,
             parser,
             writer,
             master: pair.master,
@@ -130,7 +177,9 @@ impl Terminal {
             last_input: 0,
             eof,
             exited: false,
-            attention: false,
+            attention: None,
+            asking: false,
+            answered: vec![],
             was_working: false,
             size: (size.rows, size.cols),
             sel: None,
@@ -139,20 +188,110 @@ impl Terminal {
 
     pub fn write(&mut self, bytes: &[u8]) {
         self.last_input = now_ms();
+        // someone answered whatever is on screen
+        self.asking = false;
+        self.attention = None;
+        let lines = self.prompt_lines();
+        if !lines.is_empty() {
+            self.answered = lines;
+        }
         let mut w = self.writer.lock().unwrap();
         let _ = w.write_all(bytes);
         let _ = w.flush();
     }
 
-    /// Poll process state; returns true when the terminal just went from Working to Idle.
-    pub fn tick(&mut self) -> bool {
+    /// Type a line of text and press Enter, the way a person would: pasted (bracketed, when the
+    /// program asked for that) and then Enter a moment later, so TUIs don't treat it as one paste.
+    pub fn send_line(&mut self, text: &str) {
+        let bracketed = self.parser.lock().unwrap().screen().bracketed_paste();
+        let mut bytes = Vec::new();
+        if bracketed {
+            bytes.extend_from_slice(b"\x1b[200~");
+        }
+        bytes.extend_from_slice(text.replace(['\r', '\n'], " ").as_bytes());
+        if bracketed {
+            bytes.extend_from_slice(b"\x1b[201~");
+        }
+        self.write(&bytes);
+        let writer = self.writer.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let mut w = writer.lock().unwrap();
+            let _ = w.write_all(b"\r");
+            let _ = w.flush();
+        });
+    }
+
+    /// Poll process state. Returns how long the agent had been working when it just went
+    /// from Working to Idle, if it did.
+    pub fn tick(&mut self) -> Option<u64> {
         if !self.exited && (self.eof.load(Ordering::Relaxed) || matches!(self.child.try_wait(), Ok(Some(_)))) {
             self.exited = true;
         }
         let working = self.status() == Status::Working;
-        let finished = self.was_working && !working;
+        // forget answered prompts once they're gone from the screen, so the same question asked
+        // again later still counts
+        if working && !self.answered.is_empty() {
+            let tail = self.screen_tail(7).to_lowercase();
+            if !self.answered.iter().any(|l| tail.contains(l.as_str())) {
+                self.answered.clear();
+            }
+        }
+        if working && !self.was_working {
+            self.run_start = now_ms();
+        }
+        let finished = (self.was_working && !working).then(|| self.idle_since().saturating_sub(self.run_start));
         self.was_working = working;
         finished
+    }
+
+    /// A bell or a notification escape sequence (OSC 9 / 777 / 99) the agent sent since last asked.
+    pub fn take_notice(&self) -> Option<String> {
+        self.notice.lock().unwrap().take()
+    }
+
+    fn idle_since(&self) -> u64 {
+        self.last_output.load(Ordering::Relaxed)
+    }
+
+    pub fn idle_ms(&self) -> u64 {
+        now_ms().saturating_sub(self.idle_since())
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.child.process_id()
+    }
+
+    /// The last `n` non-empty lines on screen, as plain text.
+    pub fn screen_tail(&self, n: usize) -> String {
+        let text = self.parser.lock().unwrap().screen().contents();
+        let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+        let end = lines.iter().rposition(|l| !l.is_empty()).map(|i| i + 1).unwrap_or(0);
+        lines[end.saturating_sub(n)..end].join("\n")
+    }
+
+    /// Guess whether a quiet agent is waiting on a question/permission rather than finished.
+    pub fn looks_like_prompt(&self) -> bool {
+        self.prompt_lines().iter().any(|l| !self.answered.contains(l))
+    }
+
+    /// Lines near the bottom of the screen that look like a question or permission request.
+    fn prompt_lines(&self) -> Vec<String> {
+        const PATTERNS: &[&str] = &[
+            "do you want", "(y/n)", "[y/n]", "(yes/no)", "allow", "approve", "permission", "proceed?",
+            "continue?", "press enter", "❯ 1.", "› 1.", "1. yes", "trust this",
+        ];
+        self.screen_tail(7)
+            .to_lowercase()
+            .lines()
+            .map(str::trim)
+            .filter(|l| PATTERNS.iter().any(|p| l.contains(p)))
+            .map(String::from)
+            .collect()
+    }
+
+    pub fn is_exited(&self) -> bool {
+        self.exited
     }
 
     pub fn status(&self) -> Status {
@@ -189,15 +328,17 @@ impl Terminal {
     }
 
     /// Draw the terminal into the remaining space of `ui` and handle its input.
-    pub fn ui(&mut self, ui: &mut egui::Ui, font_size: f32, focus_now: bool) {
+    pub fn ui(&mut self, ui: &mut egui::Ui, font_size: f32, focus_now: bool) -> egui::Response {
         let font = FontId::monospace(font_size);
         // measure the real advance over many glyphs: egui rounds per-glyph advances to pixels
         let (cw, ch) = ui.fonts(|f| {
             let w = f.layout_no_wrap("M".repeat(100), font.clone(), Color32::WHITE).size().x / 100.0;
             (w, f.row_height(&font))
         });
-        let avail = ui.available_size();
-        let (rect, resp) = ui.allocate_exact_size(avail, Sense::click_and_drag());
+        // a stable id per terminal, so focus survives layout changes (tabs, board panes)
+        let rect = ui.available_rect_before_wrap();
+        ui.allocate_rect(rect, Sense::hover());
+        let resp = ui.interact(rect, egui::Id::new(("jetboost-term", self.id)), Sense::click_and_drag());
         let pad = 6.0;
         let inner = rect.shrink(pad);
         let cols = ((inner.width() / cw).floor() as u16).max(10);
@@ -246,6 +387,7 @@ impl Terminal {
         }
 
         self.paint(ui, rect, inner, &font, cw, ch, focused);
+        resp
     }
 
     fn scroll(&mut self, delta: f32, ch: f32) {
@@ -413,7 +555,45 @@ impl Drop for Terminal {
 
 /// Feed bytes to the parser, answering terminal queries (cursor position, device attributes,
 /// colour queries) that TUI apps like Codex/Claude Code send at startup and may wait on.
-fn feed(p: &mut vt100::Parser, data: &[u8]) -> Vec<u8> {
+fn feed(p: &mut vt100::Parser, data: &[u8]) -> (Vec<u8>, Option<String>) {
+    let note = scan_notice(data);
+    (answer_queries(p, data), note)
+}
+
+/// Find a desktop-notification request in the output: OSC 9 (iTerm2), OSC 777 (urxvt/Ghostty),
+/// OSC 99 (kitty), or a bare BEL that isn't an OSC terminator.
+fn scan_notice(data: &[u8]) -> Option<String> {
+    let mut found = None;
+    let mut i = 0;
+    while i < data.len() {
+        if data[i] == 0x1b && data.get(i + 1) == Some(&b']') {
+            let body_start = i + 2;
+            let mut j = body_start;
+            while j < data.len() && data[j] != 0x07 && !(data[j] == 0x1b && data.get(j + 1) == Some(&b'\\')) {
+                j += 1;
+            }
+            let body = String::from_utf8_lossy(&data[body_start..j.min(data.len())]).to_string();
+            if let Some(msg) = body.strip_prefix("9;") {
+                if !msg.starts_with("4;") {
+                    found = Some(msg.to_string()); // 9;4;... is a progress report, not a notification
+                }
+            } else if let Some(rest) = body.strip_prefix("777;notify;") {
+                found = Some(rest.splitn(2, ';').nth(1).unwrap_or(rest).to_string());
+            } else if let Some(rest) = body.strip_prefix("99;") {
+                found = Some(rest.rsplit(';').next().unwrap_or("").to_string());
+            }
+            i = j + 1;
+            continue;
+        }
+        if data[i] == 0x07 {
+            found.get_or_insert_with(String::new);
+        }
+        i += 1;
+    }
+    found
+}
+
+fn answer_queries(p: &mut vt100::Parser, data: &[u8]) -> Vec<u8> {
     const QUERIES: &[&[u8]] = &[b"\x1b[6n", b"\x1b[5n", b"\x1b[c", b"\x1b[0c", b"\x1b[>c", b"\x1b[>0c", b"\x1b]10;?", b"\x1b]11;?"];
     let mut replies = Vec::new();
     let mut start = 0;

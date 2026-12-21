@@ -1,0 +1,1147 @@
+//! Everything drawn on screen. State changes go through `Action`s applied after drawing.
+
+use crate::app::{Action, App, View};
+use crate::config::{AgentPreset, Config};
+use crate::git::{self, Worktree};
+use crate::head;
+use crate::term::{self, now_ms, Attention, Kind};
+use eframe::egui::{self, Color32, Key, RichText};
+use std::path::{Path, PathBuf};
+
+// Palette: black and white. Meaning is carried by shape and brightness, never by hue.
+pub const BG: Color32 = Color32::from_rgb(0x0a, 0x0a, 0x0a);
+pub const SURFACE: Color32 = Color32::from_rgb(0x17, 0x17, 0x17);
+pub const LINE: Color32 = Color32::from_rgb(0x26, 0x26, 0x26);
+pub const FG: Color32 = Color32::from_rgb(0xfa, 0xfa, 0xfa);
+pub const MUTED: Color32 = Color32::from_rgb(0xa3, 0xa3, 0xa3);
+pub const IDLE: Color32 = Color32::from_rgb(0x73, 0x73, 0x73);
+pub const DIM: Color32 = Color32::from_rgb(0x40, 0x40, 0x40);
+
+/// How an agent or worktree is doing, drawn as a dot.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Dot {
+    Working,   // solid white
+    Attention, // white ring: finished or asking, waiting for you
+    Idle,      // grey
+    Off,       // dim
+    Paused,    // hollow grey
+}
+
+pub fn draw_dot(ui: &mut egui::Ui, dot: Dot) {
+    let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, ui.spacing().interact_size.y), egui::Sense::hover());
+    let c = r.center() + egui::vec2(0.0, 1.0);
+    let p = ui.painter();
+    match dot {
+        Dot::Working => {
+            p.circle_filled(c, 3.5, FG);
+        }
+        Dot::Attention => {
+            p.circle_stroke(c, 3.6, egui::Stroke::new(1.6_f32, FG));
+        }
+        Dot::Idle => {
+            p.circle_filled(c, 3.0, IDLE);
+        }
+        Dot::Off => {
+            p.circle_filled(c, 2.5, DIM);
+        }
+        Dot::Paused => {
+            // two short bars: a pause sign
+            for dx in [-1.8_f32, 1.8] {
+                p.line_segment([c + egui::vec2(dx, -3.0), c + egui::vec2(dx, 3.0)], egui::Stroke::new(1.6_f32, IDLE));
+            }
+        }
+    };
+}
+
+fn primary(text: &str) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text.to_string()).color(Color32::BLACK).strong()).fill(FG)
+}
+
+fn section(ui: &mut egui::Ui, title: &str, sub: &str) {
+    ui.add_space(26.0);
+    ui.label(RichText::new(title).size(15.0).strong().color(FG));
+    if !sub.is_empty() {
+        ui.label(RichText::new(sub).color(MUTED));
+    }
+    ui.add_space(10.0);
+}
+
+/// A centred, readable column for full-page views.
+fn page(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui)) {
+    egui::ScrollArea::vertical().id_salt(id).auto_shrink([false; 2]).show(ui, |ui| {
+        let w = ui.available_width().min(760.0);
+        let pad = ((ui.available_width() - w) / 2.0).max(24.0);
+        egui::Frame::none().inner_margin(egui::Margin { left: pad, right: pad, top: 28.0, bottom: 40.0 }).show(ui, |ui| {
+            ui.set_max_width(w);
+            add(ui);
+        });
+    });
+}
+
+pub fn draw(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
+    egui::SidePanel::left("sidebar").resizable(true).default_width(260.0).width_range(200.0..=480.0).show(ctx, |ui| {
+        sidebar(app, ui, actions);
+    });
+
+    let central = egui::Frame::none().fill(BG);
+    match app.view {
+        View::Worktree => {
+            if let Some((_, wt)) = app.selected.clone() {
+                if app.show_changes {
+                    egui::SidePanel::right("changes").resizable(true).default_width(380.0).width_range(240.0..=900.0).show(ctx, |ui| {
+                        changes_panel(app, ui, &wt, actions);
+                    });
+                }
+            }
+            egui::CentralPanel::default().frame(central).show(ctx, |ui| worktree_view(app, ui, actions));
+        }
+        View::Board => {
+            egui::CentralPanel::default().frame(central).show(ctx, |ui| board_view(app, ui, actions));
+        }
+        View::Head => {
+            egui::CentralPanel::default().frame(central).show(ctx, |ui| head_view(app, ui, actions));
+        }
+        View::Settings => {
+            egui::CentralPanel::default().frame(central).show(ctx, |ui| settings_view(app, ui, actions));
+        }
+        View::AddProject => {
+            egui::CentralPanel::default().frame(central).show(ctx, |ui| add_project_view(app, ui, actions));
+        }
+    }
+
+    new_wt_dialog(app, ctx);
+    remove_wt_dialog(app, ctx);
+    star_prompt(app, ctx, actions);
+    toast(app, ctx);
+}
+
+// ---- sidebar ----------------------------------------------------------------------------------
+
+fn nav_item(ui: &mut egui::Ui, selected: bool, dot: Option<Dot>, label: &str, badge: &str) -> egui::Response {
+    ui.horizontal(|ui| {
+        ui.add_space(4.0);
+        match dot {
+            Some(d) => draw_dot(ui, d),
+            None => {
+                ui.add_space(10.0);
+            }
+        }
+        let r = ui.selectable_label(selected, label);
+        if !badge.is_empty() {
+            ui.label(RichText::new(badge).small().color(MUTED));
+        }
+        r
+    })
+    .inner
+}
+
+fn sidebar(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        ui.add_space(4.0);
+        ui.label(RichText::new("Jetboost").strong().size(15.0).color(FG));
+    });
+    ui.add_space(8.0);
+
+    let head_dot = app.head_id.map(|id| app.term_dot(id));
+    let head_badge = match &app.harnesses {
+        None => String::new(),
+        Some(_) => app.head_harness().map(|h| head::display_name(&h).to_string()).unwrap_or_else(|| "no harness".into()),
+    };
+    if nav_item(ui, app.view == View::Head, head_dot.or(Some(Dot::Off)), "Head agent", &head_badge)
+        .on_hover_text("An agent that manages Jetboost for you")
+        .clicked()
+    {
+        actions.push(Action::Show(View::Head));
+    }
+    let board_dot = if app.pinned.iter().any(|id| app.term_dot(*id) == Dot::Working) {
+        Dot::Working
+    } else if app.pinned.iter().any(|id| app.term_dot(*id) == Dot::Attention) {
+        Dot::Attention
+    } else {
+        Dot::Off
+    };
+    let n = app.pinned.len();
+    if nav_item(ui, app.view == View::Board, Some(board_dot), "Board", &if n > 0 { n.to_string() } else { String::new() })
+        .on_hover_text("Agents side by side, from any project (Ctrl/Cmd+Shift+B)")
+        .clicked()
+    {
+        actions.push(Action::Show(View::Board));
+    }
+
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        ui.add_space(4.0);
+        ui.label(RichText::new("PROJECTS").small().color(IDLE));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button("+").on_hover_text("Add a project: open, create or clone").clicked() {
+                actions.push(Action::Show(View::AddProject));
+            }
+        });
+    });
+
+    let bottom_h = 40.0;
+    egui::ScrollArea::vertical().auto_shrink([false; 2]).max_height(ui.available_height() - bottom_h).show(ui, |ui| {
+        if app.cfg.repos.is_empty() {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                if ui.button("Add a project").clicked() {
+                    actions.push(Action::Show(View::AddProject));
+                }
+            });
+        }
+        for repo in &app.cfg.repos {
+            let name = repo.path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| repo.path.display().to_string());
+            let collapsed = app.collapsed.contains(&repo.path);
+            ui.add_space(4.0);
+            let header = ui.horizontal(|ui| {
+                let (ar, ar_resp) = ui.allocate_exact_size(egui::vec2(12.0, 16.0), egui::Sense::click());
+                chevron(ui.painter(), ar.center(), !collapsed, MUTED);
+                let r = ui.add(egui::Label::new(RichText::new(name.as_str()).strong().color(FG)).sense(egui::Sense::click()));
+                if ar_resp.clicked() || r.clicked() {
+                    actions.push(Action::ToggleCollapse(repo.path.clone()));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("+").on_hover_text("New worktree (Ctrl/Cmd+Shift+N)").clicked() {
+                        actions.push(Action::NewWtDialog(repo.path.clone()));
+                    }
+                });
+                r
+            });
+            header.inner.on_hover_text(pretty_path(&repo.path)).context_menu(|ui| {
+                if ui.button("New worktree…").clicked() {
+                    actions.push(Action::NewWtDialog(repo.path.clone()));
+                    ui.close_menu();
+                }
+                if ui.button("Refresh").clicked() {
+                    actions.push(Action::Refresh(repo.path.clone()));
+                    ui.close_menu();
+                }
+                if ui.button("Open folder").clicked() {
+                    actions.push(Action::OpenFolder(repo.path.clone()));
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("Remove from Jetboost").clicked() {
+                    actions.push(Action::RemoveRepo(repo.path.clone()));
+                    ui.close_menu();
+                }
+            });
+            if collapsed {
+                continue;
+            }
+            let Some(wts) = app.worktrees.get(&repo.path) else {
+                ui.label(RichText::new("      loading…").color(MUTED));
+                continue;
+            };
+            for wt in wts {
+                worktree_row(app, ui, &repo.path, wt, actions);
+            }
+        }
+    });
+
+    ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+        ui.add_space(8.0);
+        if nav_item(ui, app.view == View::Settings, None, "Settings", "").clicked() {
+            actions.push(Action::Show(if app.view == View::Settings { View::Worktree } else { View::Settings }));
+        }
+    });
+}
+
+fn worktree_row(app: &App, ui: &mut egui::Ui, repo: &Path, wt: &Worktree, actions: &mut Vec<Action>) {
+    let selected = app.view == View::Worktree && app.selected.as_ref().is_some_and(|(_, w)| *w == wt.path);
+    let live = app.terms.iter().filter(|t| t.wt == wt.path).count();
+    let paused = app.paused.iter().filter(|p| p.wt == wt.path).count();
+    let mut dot = app.wt_dot(&wt.path);
+    if dot == Dot::Off && paused > 0 {
+        dot = Dot::Paused;
+    }
+    let needs_input = app.terms.iter().any(|t| t.wt == wt.path && t.attention == Some(Attention::NeedsInput));
+    let tip = match dot {
+        Dot::Working => "agent working",
+        Dot::Attention if needs_input => "an agent needs your input",
+        Dot::Attention => "an agent finished",
+        Dot::Idle => "idle",
+        Dot::Paused => "paused; opens again when you select it",
+        Dot::Off => "no agents",
+    };
+    let label = if wt.branch.is_empty() { wt.head.clone() } else { wt.branch.clone() };
+    let resp = ui
+        .horizontal(|ui| {
+            ui.add_space(10.0);
+            draw_dot(ui, dot);
+            let mut rt = RichText::new(label);
+            if dot == Dot::Attention {
+                rt = rt.strong().color(FG);
+            }
+            let resp = ui.selectable_label(selected, rt);
+            if wt.is_main {
+                ui.label(RichText::new("root").small().color(IDLE));
+            }
+            if live + paused > 0 {
+                ui.label(RichText::new((live + paused).to_string()).small().color(MUTED));
+            }
+            resp
+        })
+        .inner
+        .on_hover_text(format!("{}\n{tip}", pretty_path(&wt.path)));
+    if resp.clicked() {
+        actions.push(Action::Select(repo.to_path_buf(), wt.path.clone()));
+    }
+    resp.context_menu(|ui| {
+        for a in &app.cfg.agents {
+            if ui.button(format!("New {}", a.name)).clicked() {
+                actions.push(Action::Select(repo.to_path_buf(), wt.path.clone()));
+                actions.push(Action::NewTerm { wt: wt.path.clone(), preset: Some(a.name.clone()), prompt: None });
+                ui.close_menu();
+            }
+        }
+        ui.separator();
+        if ui.button("Open in editor").clicked() {
+            actions.push(Action::OpenEditor(wt.path.clone()));
+            ui.close_menu();
+        }
+        if ui.button("Open folder").clicked() {
+            actions.push(Action::OpenFolder(wt.path.clone()));
+            ui.close_menu();
+        }
+        if !wt.is_main {
+            ui.separator();
+            if ui.button("Remove worktree…").clicked() {
+                actions.push(Action::RemoveWtDialog(repo.to_path_buf(), wt.clone()));
+                ui.close_menu();
+            }
+        }
+    });
+}
+
+// ---- worktree view ----------------------------------------------------------------------------
+
+struct Tab {
+    id: u64,
+    title: String,
+    dot: Dot,
+    paused: bool,
+    pinned: bool,
+}
+
+fn tabs_for(app: &App, wt: &Path) -> Vec<Tab> {
+    let mut tabs: Vec<Tab> = app
+        .terms
+        .iter()
+        .filter(|t| t.wt == wt && t.kind != Kind::Head)
+        .map(|t| Tab { id: t.id, title: t.title.clone(), dot: app.term_dot(t.id), paused: false, pinned: app.pinned.contains(&t.id) })
+        .chain(app.paused.iter().filter(|p| p.wt == wt).map(|p| Tab {
+            id: p.id,
+            title: p.title.clone(),
+            dot: Dot::Paused,
+            paused: true,
+            pinned: app.pinned.contains(&p.id),
+        }))
+        .collect();
+    tabs.sort_by_key(|t| t.id);
+    tabs
+}
+
+fn worktree_view(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+    let Some((repo, wt)) = app.selected.clone() else {
+        ui.centered_and_justified(|ui| {
+            ui.label(RichText::new("Select a worktree, or add a project with +").color(MUTED).size(15.0));
+        });
+        return;
+    };
+    // toolbar
+    egui::Frame::none().fill(ui.visuals().panel_fill).inner_margin(egui::Margin::symmetric(10.0, 6.0)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            let branch = app.worktrees.get(&repo).and_then(|l| l.iter().find(|w| w.path == wt)).map(|w| w.branch.clone()).unwrap_or_default();
+            ui.label(RichText::new(branch).strong().color(FG));
+            ui.label(RichText::new(pretty_path(&wt)).small().color(MUTED));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let n = app.status.get(&wt).map(|s| s.1.len()).unwrap_or(0);
+                if ui.selectable_label(app.show_changes, format!("Changes {n}")).on_hover_text("Ctrl/Cmd+Shift+D").clicked() {
+                    app.show_changes = !app.show_changes;
+                }
+                if ui.button("Folder").clicked() {
+                    actions.push(Action::OpenFolder(wt.clone()));
+                }
+                if ui.button("Editor").clicked() {
+                    actions.push(Action::OpenEditor(wt.clone()));
+                }
+                ui.menu_button("+ New agent", |ui| {
+                    for a in &app.cfg.agents {
+                        if ui.button(a.name.as_str()).clicked() {
+                            actions.push(Action::NewTerm { wt: wt.clone(), preset: Some(a.name.clone()), prompt: None });
+                            ui.close_menu();
+                        }
+                    }
+                });
+            });
+        });
+    });
+
+    let tabs = tabs_for(app, &wt);
+    let active = app.active.get(&wt).copied().filter(|a| tabs.iter().any(|x| x.id == *a)).or(tabs.last().map(|x| x.id));
+    if tabs.is_empty() {
+        empty_worktree(app, ui, &wt, actions);
+        return;
+    }
+    egui::Frame::none().fill(BG).inner_margin(egui::Margin::symmetric(8.0, 4.0)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            for t in &tabs {
+                draw_dot(ui, t.dot);
+                let mut label = RichText::new(t.title.as_str());
+                if t.paused {
+                    label = label.color(IDLE).italics();
+                }
+                let r = ui.selectable_label(Some(t.id) == active, label);
+                if r.clicked() {
+                    actions.push(Action::Activate(wt.clone(), t.id));
+                }
+                r.on_hover_text(if t.paused { "Paused to save resources: click to reopen with its conversation" } else { "Right-click for options" })
+                    .context_menu(|ui| {
+                        if ui.button(if t.pinned { "Unpin from board" } else { "Pin to board" }).clicked() {
+                            actions.push(Action::TogglePin(t.id));
+                            ui.close_menu();
+                        }
+                        if ui.button("Close").clicked() {
+                            actions.push(Action::CloseTerm(t.id));
+                            ui.close_menu();
+                        }
+                    });
+                if t.pinned {
+                    ui.label(RichText::new("pinned").small().color(IDLE));
+                }
+                if ui.small_button("×").on_hover_text("Close (Ctrl/Cmd+Shift+W)").clicked() {
+                    actions.push(Action::CloseTerm(t.id));
+                }
+                ui.add_space(6.0);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(t) = tabs.iter().find(|t| Some(t.id) == active) {
+                    let label = if t.pinned { "Unpin" } else { "Pin to board" };
+                    if ui.small_button(label).on_hover_text("Show this agent on the Board, next to agents from other projects").clicked() {
+                        actions.push(Action::TogglePin(t.id));
+                    }
+                }
+            });
+        });
+    });
+
+    let focus = app.focus;
+    let font_size = app.cfg.font_size;
+    if let Some(t) = app.terms.iter_mut().find(|t| Some(t.id) == active) {
+        let focus_now = focus == Some(t.id);
+        t.ui(ui, font_size, focus_now);
+        app.grid = t.grid();
+        if focus_now {
+            app.focus = None;
+        }
+    } else if let Some(id) = active {
+        paused_card(ui, id, actions);
+    }
+}
+
+fn paused_card(ui: &mut egui::Ui, id: u64, actions: &mut Vec<Action>) {
+    ui.add_space((ui.available_height() * 0.3).max(20.0));
+    ui.vertical_centered(|ui| {
+        ui.label(RichText::new("Paused").size(17.0).color(FG));
+        ui.label(RichText::new("Its terminal is closed to save resources. Its conversation is kept.").color(MUTED));
+        ui.add_space(12.0);
+        if ui.add(primary("Resume").min_size(egui::vec2(96.0, 30.0))).clicked() {
+            actions.push(Action::Resume(id));
+        }
+    });
+}
+
+fn empty_worktree(app: &App, ui: &mut egui::Ui, wt: &Path, actions: &mut Vec<Action>) {
+    ui.add_space((ui.available_height() * 0.3).max(40.0));
+    ui.vertical_centered(|ui| {
+        ui.label(RichText::new("No agents in this worktree").size(18.0).color(FG));
+        ui.add_space(4.0);
+        ui.label(RichText::new("Start one to begin working on this branch.").color(MUTED));
+        ui.add_space(16.0);
+        let row_w: f32 = app.cfg.agents.len() as f32 * 96.0;
+        ui.allocate_ui(egui::vec2(row_w.min(ui.available_width()), 36.0), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (i, a) in app.cfg.agents.iter().enumerate() {
+                    let btn = if i == 0 { primary(&a.name) } else { egui::Button::new(RichText::new(a.name.as_str()).size(14.0)) };
+                    if ui.add(btn.min_size(egui::vec2(84.0, 32.0))).clicked() {
+                        actions.push(Action::NewTerm { wt: wt.to_path_buf(), preset: Some(a.name.clone()), prompt: None });
+                    }
+                }
+            });
+        });
+        ui.add_space(20.0);
+        ui.label(RichText::new("Ctrl/Cmd+Shift+T: shell · Ctrl/Cmd+Shift+N: new worktree · Ctrl/Cmd+Shift+B: board").small().color(MUTED));
+    });
+}
+
+// ---- board ------------------------------------------------------------------------------------
+
+fn board_view(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+    let ids: Vec<u64> = app.pinned.iter().copied().filter(|id| app.terms.iter().any(|t| t.id == *id) || app.paused.iter().any(|p| p.id == *id)).collect();
+    if ids.is_empty() {
+        ui.add_space((ui.available_height() * 0.32).max(40.0));
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new("Board").size(18.0).color(FG));
+            ui.add_space(4.0);
+            ui.label(RichText::new("Put agents side by side, from any project.").color(MUTED));
+            ui.label(RichText::new("Open an agent and choose Pin to board, or right-click its tab.").color(MUTED));
+        });
+        return;
+    }
+    let n = ids.len();
+    let cols = match n {
+        1 => 1,
+        2 | 4 => 2,
+        _ => 3,
+    };
+    let rows = n.div_ceil(cols);
+    let area = ui.available_rect_before_wrap();
+    ui.allocate_rect(area, egui::Sense::hover());
+    let gap = 1.0;
+    let w = (area.width() - gap * (cols as f32 - 1.0)) / cols as f32;
+    let h = (area.height() - gap * (rows as f32 - 1.0)) / rows as f32;
+    let focus = app.focus;
+    let font_size = (app.cfg.font_size - if n > 2 { 1.5 } else { 0.0 }).max(9.0);
+    for (i, id) in ids.iter().enumerate() {
+        let (r, c) = (i / cols, i % cols);
+        let rect = egui::Rect::from_min_size(area.min + egui::vec2(c as f32 * (w + gap), r as f32 * (h + gap)), egui::vec2(w, h));
+        ui.painter().rect_filled(rect, 0.0, term::DEFAULT_BG);
+        let mut pane = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt(("pane", *id)));
+        pane.set_clip_rect(rect);
+        board_pane(app, &mut pane, *id, focus, font_size, actions);
+    }
+    // pane borders
+    for c in 1..cols {
+        let x = area.left() + c as f32 * (w + gap) - gap / 2.0;
+        ui.painter().vline(x, area.y_range(), egui::Stroke::new(1.0_f32, LINE));
+    }
+    for r in 1..rows {
+        let y = area.top() + r as f32 * (h + gap) - gap / 2.0;
+        ui.painter().hline(area.x_range(), y, egui::Stroke::new(1.0_f32, LINE));
+    }
+}
+
+fn board_pane(app: &mut App, ui: &mut egui::Ui, id: u64, focus: Option<u64>, font_size: f32, actions: &mut Vec<Action>) {
+    let (wt, title, paused) = match app.terms.iter().find(|t| t.id == id) {
+        Some(t) => (t.wt.clone(), t.title.clone(), false),
+        None => match app.paused.iter().find(|p| p.id == id) {
+            Some(p) => (p.wt.clone(), p.title.clone(), true),
+            None => return,
+        },
+    };
+    let (project, branch) = app.label_for(&wt);
+    let dot = if paused { Dot::Paused } else { app.term_dot(id) };
+    egui::Frame::none().fill(BG).inner_margin(egui::Margin::symmetric(10.0, 5.0)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            draw_dot(ui, dot);
+            ui.label(RichText::new(title.as_str()).strong().color(FG));
+            ui.label(RichText::new(if branch.is_empty() { project.clone() } else { format!("{project} · {branch}") }).small().color(MUTED));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("×").on_hover_text("Unpin from board").clicked() {
+                    actions.push(Action::TogglePin(id));
+                }
+                if ui.small_button("Open").on_hover_text("Open in its project").clicked() {
+                    if let Some(repo) = app.cfg.repos.iter().map(|r| r.path.clone()).find(|r| app.worktrees.get(r).is_some_and(|l| l.iter().any(|w| w.path == wt))) {
+                        actions.push(Action::Select(repo, wt.clone()));
+                        actions.push(Action::Activate(wt.clone(), id));
+                    }
+                }
+            });
+        });
+    });
+    if paused {
+        paused_card(ui, id, actions);
+        return;
+    }
+    if let Some(t) = app.terms.iter_mut().find(|t| t.id == id) {
+        let focus_now = focus == Some(id);
+        t.ui(ui, font_size, focus_now);
+        if focus_now {
+            app.focus = None;
+        }
+    }
+}
+
+// ---- head agent -------------------------------------------------------------------------------
+
+const HEAD_SUGGESTIONS: &[&str] = &[
+    "Make sure my agents keep working. Answer routine questions, and notify me about anything risky.",
+    "What are my agents doing right now?",
+    "Create a new project called ",
+    "Clone one of my GitHub repos and start an agent on it",
+];
+
+fn head_view(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+    let Some(found) = app.harnesses.clone() else {
+        ui.centered_and_justified(|ui| {
+            ui.label(RichText::new("Looking for installed agent harnesses…").color(MUTED));
+        });
+        return;
+    };
+    let Some(harness) = app.head_harness() else {
+        page(ui, "head-empty", |ui| {
+            ui.label(RichText::new("Head agent").size(22.0).strong().color(FG));
+            ui.add_space(6.0);
+            ui.label(RichText::new("The head agent runs on a coding agent you already have. None was found on your PATH.").color(MUTED));
+            ui.add_space(14.0);
+            for (cmd, name, _) in head::HARNESSES {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(*name).color(FG));
+                    ui.label(RichText::new(format!("`{cmd}`")).monospace().color(IDLE));
+                });
+            }
+            ui.add_space(14.0);
+            ui.label(RichText::new("Install one, then restart Jetboost.").color(MUTED));
+        });
+        return;
+    };
+    egui::Frame::none().fill(ui.visuals().panel_fill).inner_margin(egui::Margin::symmetric(10.0, 6.0)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            if let Some(id) = app.head_id {
+                draw_dot(ui, app.term_dot(id));
+            }
+            ui.label(RichText::new("Head agent").strong().color(FG));
+            ui.label(RichText::new(format!("on {}", head::display_name(&harness))).small().color(MUTED));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Restart").clicked() {
+                    actions.push(Action::RestartHead);
+                }
+                if found.len() > 1 {
+                    let mut choice = harness.clone();
+                    egui::ComboBox::from_id_salt("harness").selected_text(head::display_name(&choice).to_string()).show_ui(ui, |ui| {
+                        for h in &found {
+                            ui.selectable_value(&mut choice, h.clone(), head::display_name(h));
+                        }
+                    });
+                    if choice != harness {
+                        app.cfg.head_harness = choice;
+                        app.cfg.save();
+                        actions.push(Action::RestartHead);
+                    }
+                }
+            });
+        });
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Try").small().color(IDLE));
+            for s in HEAD_SUGGESTIONS {
+                let short: String = s.split(['.', ',']).next().unwrap_or(s).trim().to_string();
+                if ui.small_button(short).on_hover_text(*s).clicked() {
+                    if let Some(t) = app.head_id.and_then(|id| app.terms.iter_mut().find(|t| t.id == id)) {
+                        if s.ends_with(' ') {
+                            t.write(s.as_bytes()); // let the user finish the sentence
+                        } else {
+                            t.send_line(s);
+                        }
+                        app.focus = Some(t.id);
+                    }
+                }
+            }
+        });
+    });
+    let focus = app.focus;
+    let font_size = app.cfg.font_size;
+    if let Some(t) = app.head_id.and_then(|id| app.terms.iter_mut().find(|t| t.id == id)) {
+        let focus_now = focus == Some(t.id);
+        t.ui(ui, font_size, focus_now);
+        if focus_now {
+            app.focus = None;
+        }
+    }
+}
+
+// ---- add project ------------------------------------------------------------------------------
+
+fn add_project_view(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+    let projects_dir = app.cfg.projects_dir.clone();
+    page(ui, "add-project", |ui| {
+        ui.label(RichText::new("Add a project").size(22.0).strong().color(FG));
+        ui.label(RichText::new(format!("New and cloned projects go in {}. Change it in Settings.", pretty_path(&projects_dir))).color(MUTED));
+
+        section(ui, "Open a folder", "Any git repository on this computer.");
+        ui.horizontal(|ui| {
+            let r = ui.add(egui::TextEdit::singleline(&mut app.add_path).hint_text("~/code/my-project").desired_width(440.0));
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if (ui.add_enabled(!app.add_path.trim().is_empty(), egui::Button::new("Open")).clicked() || enter) && !app.add_path.trim().is_empty() {
+                actions.push(Action::AddFolder(app.add_path.clone()));
+            }
+        });
+
+        section(ui, "New project", "An empty git repository with a README, ready for an agent.");
+        ui.horizontal(|ui| {
+            let r = ui.add(egui::TextEdit::singleline(&mut app.new_name).hint_text("my-new-app").desired_width(300.0));
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if !app.new_name.trim().is_empty() {
+                ui.label(RichText::new(pretty_path(&projects_dir.join(app.new_name.trim()))).small().color(IDLE));
+            }
+            if (ui.add_enabled(!app.new_name.trim().is_empty(), egui::Button::new("Create")).clicked() || enter) && !app.new_name.trim().is_empty() {
+                actions.push(Action::CreateProject(app.new_name.clone()));
+            }
+        });
+
+        section(ui, "Clone from GitHub", "Your repositories, through the GitHub CLI (gh).");
+        match &app.repos {
+            None => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("Loading your repositories…").color(MUTED));
+                });
+            }
+            Some(Err(e)) => {
+                if e.contains("auth login") || e.contains("not logged") {
+                    ui.label(RichText::new("You're not signed in to the GitHub CLI. Run `gh auth login` in a terminal, then retry.").color(MUTED));
+                } else {
+                    ui.label(RichText::new(e.as_str()).color(MUTED));
+                }
+                ui.add_space(4.0);
+                if ui.button("Retry").clicked() {
+                    actions.push(Action::LoadRepos);
+                }
+            }
+            Some(Ok(list)) => {
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut app.repo_filter).hint_text("Filter").desired_width(300.0));
+                    ui.label(RichText::new(format!("{} repositories", list.len())).small().color(IDLE));
+                    if ui.small_button("Refresh").clicked() {
+                        actions.push(Action::LoadRepos);
+                    }
+                });
+                ui.add_space(6.0);
+                let f = app.repo_filter.to_lowercase();
+                let present: Vec<String> = app.cfg.repos.iter().filter_map(|r| r.path.file_name().map(|n| n.to_string_lossy().to_lowercase())).collect();
+                for r in list.iter().filter(|r| f.is_empty() || r.name_with_owner.to_lowercase().contains(&f)).take(80) {
+                    egui::Frame::none().inner_margin(egui::Margin::symmetric(0.0, 3.0)).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(r.name_with_owner.as_str()).color(FG));
+                                    if r.is_private {
+                                        ui.label(RichText::new("private").small().color(IDLE));
+                                    }
+                                });
+                                if let Some(d) = r.description.as_deref().filter(|d| !d.is_empty()) {
+                                    ui.label(RichText::new(d).small().color(MUTED));
+                                }
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let short = r.name_with_owner.rsplit('/').next().unwrap_or("").to_lowercase();
+                                if app.cloning.contains(&r.name_with_owner) {
+                                    ui.spinner();
+                                } else if present.contains(&short) {
+                                    ui.label(RichText::new("added").small().color(IDLE));
+                                } else if ui.button("Clone").clicked() {
+                                    actions.push(Action::Clone(r.name_with_owner.clone()));
+                                }
+                            });
+                        });
+                    });
+                    ui.separator();
+                }
+            }
+        }
+    });
+}
+
+// ---- settings ---------------------------------------------------------------------------------
+
+fn settings_view(app: &mut App, ui: &mut egui::Ui, _actions: &mut Vec<Action>) {
+    let before = serde_json::to_string(&app.cfg).unwrap_or_default();
+    let harnesses = app.harnesses.clone().unwrap_or_default();
+    let s = &mut app.cfg;
+    page(ui, "settings", |ui| {
+        ui.label(RichText::new("Settings").size(22.0).strong().color(FG));
+        ui.label(RichText::new("Changes are saved as you make them.").color(MUTED));
+
+        let row = |ui: &mut egui::Ui, label: &str, help: &str, add: &mut dyn FnMut(&mut egui::Ui)| {
+            ui.add_space(4.0);
+            ui.horizontal_top(|ui| {
+                let (r, _) = ui.allocate_exact_size(egui::vec2(190.0, 24.0), egui::Sense::hover());
+                ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(14.0), FG);
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| add(ui));
+                    if !help.is_empty() {
+                        ui.add(egui::Label::new(RichText::new(help).small().color(IDLE)).wrap());
+                    }
+                });
+            });
+            ui.add_space(6.0);
+        };
+        let path_field = |ui: &mut egui::Ui, p: &mut PathBuf| {
+            let mut t = pretty_path(p);
+            if ui.add(egui::TextEdit::singleline(&mut t).desired_width(360.0)).changed() {
+                *p = expand_tilde(&t);
+            }
+            if ui.small_button("Open").clicked() {
+                let _ = std::fs::create_dir_all(&*p);
+                open_folder(p);
+            }
+        };
+
+        section(ui, "Folders", "");
+        row(ui, "Projects folder", "Where new and cloned projects are created.", &mut |ui| path_field(ui, &mut s.projects_dir));
+        row(ui, "Worktrees folder", "New worktrees go in <folder>/<project>/<branch>.", &mut |ui| path_field(ui, &mut s.workspace_dir));
+
+        section(ui, "Agents", "");
+        row(ui, "Notifications", "", &mut |ui| {
+            ui.checkbox(&mut s.notify, "Notify me when an agent finishes or needs input");
+        });
+        row(ui, "Pause idle agents after", "Closes the terminal of an agent that sat idle, unless it runs background jobs. It reopens with its conversation when you come back. 0 = never.", &mut |ui| {
+            ui.add(egui::DragValue::new(&mut s.pause_after_min).range(0..=1440).suffix(" min"));
+        });
+        row(ui, "Head agent runs on", "", &mut |ui| {
+            let label = if s.head_harness == "auto" { "Automatic".to_string() } else { head::display_name(&s.head_harness).to_string() };
+            egui::ComboBox::from_id_salt("head-harness").selected_text(label).show_ui(ui, |ui| {
+                ui.selectable_value(&mut s.head_harness, "auto".to_string(), "Automatic");
+                for h in &harnesses {
+                    ui.selectable_value(&mut s.head_harness, h.clone(), head::display_name(h));
+                }
+            });
+        });
+
+        section(ui, "Terminal", "");
+        row(ui, "Shell", "", &mut |ui| {
+            ui.add(egui::TextEdit::singleline(&mut s.shell).hint_text(if cfg!(windows) { "powershell.exe" } else { "$SHELL" }).desired_width(360.0));
+        });
+        row(ui, "Font size", "", &mut |ui| {
+            ui.add(egui::Slider::new(&mut s.font_size, 9.0..=24.0));
+        });
+        row(ui, "Scrollback", "", &mut |ui| {
+            ui.add(egui::DragValue::new(&mut s.scrollback).range(500..=200_000).suffix(" lines"));
+        });
+        row(ui, "Editor command", "Used by Open in editor.", &mut |ui| {
+            ui.add(egui::TextEdit::singleline(&mut s.editor).desired_width(360.0));
+        });
+
+        section(
+            ui,
+            "Agent presets",
+            "Command runs in the worktree. With a task, {prompt} is replaced by the quoted task. Resume reopens a paused agent.",
+        );
+        let mut remove = None;
+        egui::Grid::new("agents").num_columns(5).spacing([8.0, 6.0]).show(ui, |ui| {
+            for h in ["Name", "Command", "With a task", "Resume"] {
+                ui.label(RichText::new(h).small().color(IDLE));
+            }
+            ui.end_row();
+            for (i, a) in s.agents.iter_mut().enumerate() {
+                ui.add_sized([90.0, 24.0], egui::TextEdit::singleline(&mut a.name));
+                ui.add_sized([130.0, 24.0], egui::TextEdit::singleline(&mut a.command));
+                ui.add_sized([190.0, 24.0], egui::TextEdit::singleline(&mut a.prompt_template));
+                ui.add_sized([170.0, 24.0], egui::TextEdit::singleline(&mut a.resume_command));
+                if ui.small_button("×").on_hover_text("Remove").clicked() {
+                    remove = Some(i);
+                }
+                ui.end_row();
+            }
+        });
+        if let Some(i) = remove {
+            s.agents.remove(i);
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui.button("+ Add preset").clicked() {
+                s.agents.push(AgentPreset { name: "Agent".into(), command: String::new(), prompt_template: String::new(), resume_command: String::new() });
+            }
+            if ui.button("Restore default presets").clicked() {
+                s.agents = Config::default().agents;
+            }
+        });
+
+        section(ui, "About", "");
+        ui.label(RichText::new(format!("Jetboost {}", env!("CARGO_PKG_VERSION"))).color(MUTED));
+        ui.hyperlink_to("github.com/ReallyFloppyPenguin/jetboost", "https://github.com/ReallyFloppyPenguin/jetboost");
+        ui.label(RichText::new(format!("Settings file: {}", pretty_path(&crate::config::dir().join("config.json")))).small().color(IDLE));
+    });
+    if serde_json::to_string(&app.cfg).unwrap_or_default() != before {
+        app.cfg.save();
+    }
+}
+
+// ---- changes panel ----------------------------------------------------------------------------
+
+fn changes_panel(app: &App, ui: &mut egui::Ui, wt: &Path, actions: &mut Vec<Action>) {
+    let (branch, files) = match app.status.get(wt) {
+        Some((b, f)) => (b.as_str(), f.as_slice()),
+        None => ("", &[][..]),
+    };
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Changes").strong());
+        ui.label(RichText::new(files.len().to_string()).color(MUTED));
+    });
+    if !branch.is_empty() {
+        ui.label(RichText::new(branch).small().color(MUTED));
+    }
+    ui.separator();
+    let selected_file = app.diff.as_ref().filter(|d| d.0 == wt).map(|d| d.1.as_str());
+    let list_h = (ui.available_height() * 0.35).max(80.0);
+    egui::ScrollArea::vertical().id_salt("files").max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
+        if files.is_empty() {
+            ui.label(RichText::new("Working tree clean").color(MUTED));
+        }
+        for f in files {
+            let c = if f.code.contains('D') { IDLE } else { MUTED };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{:>2}", f.code.trim())).monospace().color(c));
+                if ui.selectable_label(selected_file == Some(f.path.as_str()), f.path.as_str()).clicked() {
+                    actions.push(Action::ShowDiff(f.path.clone(), f.code == "??"));
+                }
+            });
+        }
+    });
+    ui.separator();
+    if let Some((_, file, text)) = app.diff.as_ref().filter(|d| d.0 == wt) {
+        ui.label(RichText::new(file).small().strong());
+        egui::ScrollArea::both().id_salt("diff").auto_shrink([false; 2]).show(ui, |ui| {
+            let mut job = egui::text::LayoutJob::default();
+            job.wrap.max_width = f32::INFINITY;
+            let font = egui::FontId::monospace(12.0);
+            for line in text.lines().take(5000) {
+                // added: bright on a raised band; removed: dim; context: mid grey
+                let (color, band) = if line.starts_with("+++") || line.starts_with("---") || line.starts_with("@@") {
+                    (IDLE, Color32::TRANSPARENT)
+                } else if line.starts_with('+') {
+                    (FG, Color32::from_rgb(0x1f, 0x1f, 0x1f))
+                } else if line.starts_with('-') {
+                    (IDLE, Color32::TRANSPARENT)
+                } else {
+                    (MUTED, Color32::TRANSPARENT)
+                };
+                let fmt = egui::TextFormat { background: band, ..egui::TextFormat::simple(font.clone(), color) };
+                job.append(line, 0.0, fmt.clone());
+                job.append("\n", 0.0, fmt);
+            }
+            ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Extend));
+        });
+    } else {
+        ui.label(RichText::new("Select a file to see its diff").color(MUTED));
+    }
+}
+
+// ---- dialogs ----------------------------------------------------------------------------------
+
+fn new_wt_dialog(app: &mut App, ctx: &egui::Context) {
+    let Some(d) = &mut app.new_wt else { return };
+    let mut open = true;
+    let mut create = false;
+    let repo_name = d.repo.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let dest = app.cfg.workspace_dir.join(&repo_name).join(git::sanitize_branch(&d.branch));
+    egui::Window::new(format!("New worktree · {repo_name}")).open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        egui::Grid::new("nwt").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+            ui.label("Branch");
+            let r = ui.add(egui::TextEdit::singleline(&mut d.branch).hint_text("feature/login-page").desired_width(360.0));
+            if d.branch.is_empty() && !r.has_focus() {
+                r.request_focus();
+            }
+            ui.end_row();
+            ui.label("Base");
+            ui.add(egui::TextEdit::singleline(&mut d.base).hint_text("HEAD").desired_width(360.0));
+            ui.end_row();
+            ui.label("Agent");
+            let name = d.agent.clone().unwrap_or_else(|| "None".into());
+            egui::ComboBox::from_id_salt("agent").selected_text(name).show_ui(ui, |ui| {
+                ui.selectable_value(&mut d.agent, None, "None");
+                for a in &app.cfg.agents {
+                    ui.selectable_value(&mut d.agent, Some(a.name.clone()), a.name.as_str());
+                }
+            });
+            ui.end_row();
+            ui.label("Task");
+            ui.add(egui::TextEdit::multiline(&mut d.prompt).hint_text("Optional: what should the agent do?").desired_rows(4).desired_width(360.0));
+            ui.end_row();
+        });
+        ui.label(RichText::new(format!("Location: {}", pretty_path(&dest))).small().color(MUTED));
+        ui.add_space(6.0);
+        let ok = !d.branch.trim().is_empty();
+        if ui.add_enabled(ok, primary("Create worktree")).clicked() {
+            create = true;
+        }
+    });
+    if create {
+        let d = app.new_wt.take().unwrap();
+        let launch = d.agent.map(|a| (a, d.prompt.clone()));
+        git::create_worktree(
+            git::CreateReq { repo: d.repo, branch: d.branch.trim().to_string(), base: d.base, dest, launch, reply: None },
+            app.tx.clone(),
+            ctx.clone(),
+        );
+    } else if !open {
+        app.new_wt = None;
+    }
+}
+
+fn remove_wt_dialog(app: &mut App, ctx: &egui::Context) {
+    let Some(d) = &mut app.remove_wt else { return };
+    let mut open = true;
+    let mut confirm = false;
+    let running = app.terms.iter().filter(|t| t.wt == d.path).count();
+    egui::Window::new("Remove worktree").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        ui.label(format!("Remove {} ?", pretty_path(&d.path)));
+        if running > 0 {
+            ui.label(RichText::new(format!("{running} terminal(s) in it will be closed.")).color(FG).strong());
+        }
+        ui.checkbox(&mut d.force, "Force (discard uncommitted changes)");
+        if !d.branch.is_empty() && d.branch != "(detached)" {
+            ui.checkbox(&mut d.delete_branch, format!("Also delete branch '{}'", d.branch));
+        }
+        ui.add_space(6.0);
+        if ui.button(RichText::new("Remove").strong()).clicked() {
+            confirm = true;
+        }
+    });
+    if confirm {
+        let d = app.remove_wt.take().unwrap();
+        let ids: Vec<u64> = app.terms.iter().map(|t| (t.id, &t.wt)).chain(app.paused.iter().map(|p| (p.id, &p.wt))).filter(|(_, w)| **w == d.path).map(|(id, _)| id).collect();
+        for id in ids {
+            app.close_term(id);
+        }
+        let branch = d.delete_branch.then_some(d.branch);
+        git::remove_worktree(d.repo, d.path, d.force, branch, app.tx.clone(), ctx.clone());
+    } else if !open {
+        app.remove_wt = None;
+    }
+}
+
+fn star_prompt(app: &App, ctx: &egui::Context, actions: &mut Vec<Action>) {
+    if !app.ask_star {
+        return;
+    }
+    egui::Window::new("star").title_bar(false).collapsible(false).resizable(false).anchor(egui::Align2::RIGHT_BOTTOM, [-18.0, -18.0]).show(ctx, |ui| {
+        ui.set_max_width(320.0);
+        ui.label(RichText::new("Would you like to give Jetboost a star?").strong().color(FG));
+        ui.add_space(2.0);
+        ui.label(RichText::new("It helps other people find it. Jetboost uses your signed-in GitHub CLI, and will only ask once.").color(MUTED));
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if ui.add(primary("Star on GitHub")).clicked() {
+                actions.push(Action::Star(true));
+            }
+            if ui.button("No thanks").clicked() {
+                actions.push(Action::Star(false));
+            }
+        });
+    });
+}
+
+fn toast(app: &mut App, ctx: &egui::Context) {
+    let Some((msg, at, err)) = &app.toast else { return };
+    if now_ms().saturating_sub(*at) > 5_000 {
+        app.toast = None;
+        return;
+    }
+    let (msg, err) = (msg.clone(), *err);
+    egui::Area::new(egui::Id::new("toast")).anchor(egui::Align2::CENTER_BOTTOM, [0.0, -18.0]).show(ctx, |ui| {
+        egui::Frame::popup(ui.style()).show(ui, |ui| {
+            ui.label(RichText::new(if err { format!("Error: {msg}") } else { msg }).color(FG));
+        });
+    });
+    ctx.request_repaint_after(std::time::Duration::from_millis(5_100));
+}
+
+// ---- helpers ----------------------------------------------------------------------------------
+
+/// Show paths under the home directory as ~/...
+pub fn pretty_path(p: &Path) -> String {
+    match dirs::home_dir().and_then(|h| p.strip_prefix(h).ok().map(Path::to_path_buf)) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Some(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
+        None => p.display().to_string(),
+    }
+}
+
+pub fn expand_tilde(p: &str) -> PathBuf {
+    match p.strip_prefix("~") {
+        Some(rest) => dirs::home_dir().unwrap_or_default().join(rest.trim_start_matches(['/', '\\'])),
+        None => PathBuf::from(p),
+    }
+}
+
+pub fn open_with(cmd: &str, path: &Path) {
+    let mut parts = cmd.split_whitespace();
+    let Some(prog) = parts.next() else { return };
+    let args: Vec<&str> = parts.collect();
+    let mut c = if cfg!(windows) {
+        // so `code` resolves to code.cmd
+        let mut c = std::process::Command::new("cmd");
+        c.arg("/C").arg(prog);
+        c
+    } else {
+        std::process::Command::new(prog)
+    };
+    let _ = c.args(args).arg(path).spawn();
+}
+
+pub fn open_folder(path: &Path) {
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(windows) {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    let _ = std::process::Command::new(opener).arg(path).spawn();
+}
+
+/// Small disclosure triangle: pointing down when open, right when collapsed.
+fn chevron(p: &egui::Painter, c: egui::Pos2, open: bool, color: Color32) {
+    let s = 3.5;
+    let pts = if open {
+        vec![c + egui::vec2(-s, -s * 0.6), c + egui::vec2(s, -s * 0.6), c + egui::vec2(0.0, s * 0.8)]
+    } else {
+        vec![c + egui::vec2(-s * 0.6, -s), c + egui::vec2(s * 0.8, 0.0), c + egui::vec2(-s * 0.6, s)]
+    };
+    p.add(egui::Shape::convex_polygon(pts, color, egui::Stroke::NONE));
+}
+
+pub fn style(ctx: &egui::Context) {
+    let mut v = egui::Visuals::dark();
+    v.override_text_color = None;
+    v.panel_fill = BG;
+    v.window_fill = SURFACE;
+    v.faint_bg_color = SURFACE;
+    v.extreme_bg_color = Color32::from_rgb(0x00, 0x00, 0x00);
+    v.window_stroke = egui::Stroke::new(1.0_f32, LINE);
+    v.window_shadow = egui::epaint::Shadow { offset: egui::vec2(0.0, 8.0), blur: 24.0, spread: 0.0, color: Color32::from_black_alpha(90) };
+    v.popup_shadow = egui::epaint::Shadow { offset: egui::vec2(0.0, 4.0), blur: 12.0, spread: 0.0, color: Color32::from_black_alpha(80) };
+    v.window_rounding = egui::Rounding::same(10.0);
+    v.menu_rounding = egui::Rounding::same(8.0);
+    v.selection.bg_fill = LINE;
+    v.selection.stroke = egui::Stroke::new(1.0_f32, FG);
+    v.hyperlink_color = FG;
+    v.text_cursor.stroke = egui::Stroke::new(2.0_f32, FG);
+
+    // flat widgets: no borders, quiet fills, a slightly brighter hover
+    let w = &mut v.widgets;
+    w.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, LINE);
+    w.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, MUTED);
+    w.inactive.bg_fill = SURFACE;
+    w.inactive.weak_bg_fill = SURFACE;
+    w.inactive.bg_stroke = egui::Stroke::NONE;
+    w.inactive.fg_stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(0xd4, 0xd4, 0xd4));
+    w.hovered.bg_fill = Color32::from_rgb(0x26, 0x26, 0x26);
+    w.hovered.weak_bg_fill = Color32::from_rgb(0x26, 0x26, 0x26);
+    w.hovered.bg_stroke = egui::Stroke::NONE;
+    w.hovered.fg_stroke = egui::Stroke::new(1.0_f32, FG);
+    w.hovered.expansion = 0.0;
+    w.active.bg_fill = DIM;
+    w.active.weak_bg_fill = DIM;
+    w.active.bg_stroke = egui::Stroke::NONE;
+    w.active.fg_stroke = egui::Stroke::new(1.0_f32, FG);
+    w.active.expansion = 0.0;
+    w.open.weak_bg_fill = SURFACE;
+    w.open.bg_stroke = egui::Stroke::NONE;
+    for s in [&mut w.noninteractive, &mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+        s.rounding = egui::Rounding::same(6.0);
+    }
+    ctx.set_visuals(v);
+    ctx.style_mut(|s| {
+        s.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        s.spacing.button_padding = egui::vec2(10.0, 5.0);
+        s.spacing.menu_margin = egui::Margin::same(6.0);
+        s.spacing.window_margin = egui::Margin::same(16.0);
+        s.interaction.selectable_labels = false;
+    });
+}
