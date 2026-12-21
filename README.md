@@ -42,6 +42,7 @@ The builds aren't signed yet. On Windows, SmartScreen may need *More info → Ru
 - **Projects folder, like Orca.** Open any repository, create a new one, or clone from your GitHub account (through the `gh` CLI) into your projects folder.
 - **Built-in terminals.** Real PTYs on every OS (ConPTY on Windows), truecolor, scrollback, selection and copy, bracketed paste, and replies to terminal queries, so TUI agents work properly.
 - **Changes panel.** Live `git status` and the diff for the selected worktree.
+- **Updates.** When a new release is out, Jetboost asks "Would you like to update?" and, on yes, downloads it, checks it against the release's SHA256SUMS, swaps it in and restarts with your agents where they were. A `.deb` install hands the new package to your software installer instead. Turn it off in Settings.
 - **Settings page** for folders, agent presets (command, task template, resume command), pause timeout, notifications, shell, font and editor.
 
 ## `jetboost ctl`

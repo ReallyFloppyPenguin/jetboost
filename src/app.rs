@@ -6,7 +6,7 @@ use crate::git::{self, FileChange, GitMsg, Worktree};
 use crate::github::{self, GhRepo};
 use crate::session::{SavedAgent, Session};
 use crate::term::{now_ms, Attention, Kind, SpawnSpec, Status, Terminal};
-use crate::{ctl, head, notify, procs, views};
+use crate::{ctl, head, notify, procs, update, views};
 use eframe::egui::{self, Key, Modifiers};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -68,6 +68,7 @@ pub enum Action {
     LoadRepos,
     RestartHead,
     Star(bool),
+    Update(UpdateChoice),
 }
 
 pub struct App {
@@ -111,6 +112,10 @@ pub struct App {
     pub repo_filter: String,
     pub cloning: HashSet<String>,
     pub ask_star: bool,
+    /// A newer release we're offering, and whether it's being installed.
+    pub update_offer: Option<update::Release>,
+    pub updating: bool,
+    last_update_check: Option<u64>,
 
     waiters: Vec<(Sender<String>, u64)>,
     /// attention events nobody has `ctl wait`ed for yet (oldest first)
@@ -164,6 +169,9 @@ impl App {
             repo_filter: String::new(),
             cloning: HashSet::new(),
             ask_star: false,
+            update_offer: None,
+            updating: false,
+            last_update_check: None,
             waiters: vec![],
             unreported: Default::default(),
             pause_checking: HashSet::new(),
@@ -207,6 +215,7 @@ impl App {
                 ctx.request_repaint();
             });
         }
+        update::cleanup();
         // fetch the repo list now, so "Add a project" has it ready
         app.load_repos(&ctx);
         if !app.cfg.star_asked {
@@ -543,6 +552,26 @@ impl App {
                     }
                 }
                 GitMsg::AskStar => self.ask_star = !self.cfg.star_asked,
+                GitMsg::Update { result, manual } => match result {
+                    Ok(Some(rel)) if manual || rel.version() != self.cfg.skipped_version => self.update_offer = Some(rel),
+                    Ok(_) if manual => self.toast(format!("Jetboost {} is the latest version", update::current()), false),
+                    Err(e) if manual => self.toast(format!("Couldn't check for updates: {e}"), true),
+                    _ => {}
+                },
+                GitMsg::Updated(r) => {
+                    self.updating = false;
+                    match r {
+                        Ok(update::Outcome::Restart) => {
+                            self.save_session();
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        Ok(update::Outcome::HandedOff(msg)) => {
+                            self.update_offer = None;
+                            self.toast(msg, false);
+                        }
+                        Err(e) => self.toast(format!("Update failed: {e}"), true),
+                    }
+                }
                 GitMsg::Info(m) => self.toast(m, false),
                 GitMsg::Error(e) => {
                     self.cloning.clear();
@@ -761,6 +790,25 @@ impl App {
                     }
                     self.ensure_head(ctx);
                 }
+                Action::Update(choice) => match choice {
+                    UpdateChoice::Install => {
+                        if let Some(rel) = self.update_offer.clone() {
+                            self.updating = true;
+                            update::apply(rel, self.tx.clone(), ctx.clone());
+                        }
+                    }
+                    UpdateChoice::Later => self.update_offer = None,
+                    UpdateChoice::Skip => {
+                        if let Some(rel) = self.update_offer.take() {
+                            self.cfg.skipped_version = rel.version().to_string();
+                            self.cfg.save();
+                        }
+                    }
+                    UpdateChoice::Check => {
+                        self.last_update_check = Some(now_ms());
+                        update::check(true, self.tx.clone(), ctx.clone());
+                    }
+                },
                 Action::Star(yes) => {
                     self.ask_star = false;
                     self.cfg.star_asked = true;
@@ -972,6 +1020,11 @@ impl eframe::App for App {
         self.window_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         self.track_attention(ctx);
         self.auto_pause();
+        // look for a new release at startup, then every 6 hours
+        if self.cfg.check_updates && self.last_update_check.is_none_or(|t| now_ms().saturating_sub(t) > 6 * 3600 * 1000) {
+            self.last_update_check = Some(now_ms());
+            update::check(false, self.tx.clone(), ctx.clone());
+        }
 
         let working = self.terms.iter().filter(|t| t.status() == Status::Working).count();
         let waiting = self.terms.iter().filter(|t| t.attention.is_some()).count();
@@ -1118,4 +1171,12 @@ mod tests {
         let codex = resume_or_fresh("codex resume --last", "codex", cwd);
         assert!(codex.starts_with("codex resume --last") && codex.ends_with("codex }") || codex == "codex resume --last || codex");
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum UpdateChoice {
+    Install,
+    Later,
+    Skip,
+    Check,
 }

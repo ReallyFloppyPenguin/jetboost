@@ -1,6 +1,6 @@
 //! Everything drawn on screen. State changes go through `Action`s applied after drawing.
 
-use crate::app::{Action, App, View};
+use crate::app::{Action, App, UpdateChoice, View};
 use crate::config::{AgentPreset, Config};
 use crate::git::{self, Worktree};
 use crate::head;
@@ -111,7 +111,11 @@ pub fn draw(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
 
     new_wt_dialog(app, ctx);
     remove_wt_dialog(app, ctx);
-    star_prompt(app, ctx, actions);
+    if app.update_offer.is_some() {
+        update_prompt(app, ctx, actions);
+    } else {
+        star_prompt(app, ctx, actions);
+    }
     toast(app, ctx);
 }
 
@@ -752,7 +756,7 @@ fn add_project_view(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>)
 
 // ---- settings ---------------------------------------------------------------------------------
 
-fn settings_view(app: &mut App, ui: &mut egui::Ui, _actions: &mut Vec<Action>) {
+fn settings_view(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     let before = serde_json::to_string(&app.cfg).unwrap_or_default();
     let harnesses = app.harnesses.clone().unwrap_or_default();
     let s = &mut app.cfg;
@@ -818,6 +822,15 @@ fn settings_view(app: &mut App, ui: &mut egui::Ui, _actions: &mut Vec<Action>) {
         });
         row(ui, "Editor command", "Used by Open in editor.", &mut |ui| {
             ui.add(egui::TextEdit::singleline(&mut s.editor).desired_width(360.0));
+        });
+
+        section(ui, "Updates", "");
+        let version_help = format!("You have Jetboost {}.", crate::update::current());
+        row(ui, "Jetboost", &version_help, &mut |ui| {
+            ui.checkbox(&mut s.check_updates, "Check for updates automatically");
+            if ui.small_button("Check now").clicked() {
+                actions.push(Action::Update(UpdateChoice::Check));
+            }
         });
 
         section(
@@ -1008,6 +1021,37 @@ fn remove_wt_dialog(app: &mut App, ctx: &egui::Context) {
     } else if !open {
         app.remove_wt = None;
     }
+}
+
+fn update_prompt(app: &App, ctx: &egui::Context, actions: &mut Vec<Action>) {
+    let Some(rel) = &app.update_offer else { return };
+    egui::Window::new("update").title_bar(false).collapsible(false).resizable(false).anchor(egui::Align2::RIGHT_BOTTOM, [-18.0, -18.0]).show(ctx, |ui| {
+        ui.set_max_width(320.0);
+        ui.label(RichText::new(format!("Jetboost {} is available", rel.version())).strong().color(FG));
+        ui.add_space(2.0);
+        ui.label(RichText::new(format!("You have {}. Would you like to update?", crate::update::current())).color(MUTED));
+        ui.add(egui::Label::new(RichText::new(crate::update::describe(crate::update::install_kind())).small().color(IDLE)).wrap());
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if app.updating {
+                ui.spinner();
+                ui.label(RichText::new("Updating…").color(MUTED));
+                return;
+            }
+            if ui.add(primary("Update")).clicked() {
+                actions.push(Action::Update(UpdateChoice::Install));
+            }
+            if ui.button("Later").clicked() {
+                actions.push(Action::Update(UpdateChoice::Later));
+            }
+            if ui.button("Skip this version").clicked() {
+                actions.push(Action::Update(UpdateChoice::Skip));
+            }
+        });
+        if !app.updating && ui.add(egui::Label::new(RichText::new("What's new").small().underline().color(MUTED)).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            open_folder(Path::new(&rel.html_url));
+        }
+    });
 }
 
 fn star_prompt(app: &App, ctx: &egui::Context, actions: &mut Vec<Action>) {

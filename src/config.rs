@@ -38,6 +38,10 @@ pub struct Config {
     pub head_harness: String,
     /// Whether we've already asked about starring Jetboost on GitHub.
     pub star_asked: bool,
+    /// Look for a newer Jetboost on GitHub Releases and offer to install it.
+    pub check_updates: bool,
+    /// A version the user chose to skip.
+    pub skipped_version: String,
     /// Command used for "Open in editor", receives the worktree path as its argument.
     pub editor: String,
     /// Ask the OS for attention when an agent finishes while the window is unfocused.
@@ -73,6 +77,8 @@ impl Default for Config {
             pause_after_min: 15,
             head_harness: "auto".into(),
             star_asked: false,
+            check_updates: true,
+            skipped_version: String::new(),
             editor: "code".into(),
             notify: true,
             scrollback: 10_000,

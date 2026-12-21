@@ -10,6 +10,7 @@ mod notify;
 mod procs;
 mod session;
 mod term;
+mod update;
 mod views;
 
 use eframe::egui;

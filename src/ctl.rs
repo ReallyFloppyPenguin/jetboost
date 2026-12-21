@@ -48,7 +48,9 @@ pub fn serve(tx: Sender<Request>, ctx: eframe::egui::Context) -> std::io::Result
     let token = random_token();
     let ep = Endpoint { port: listener.local_addr()?.port(), token: token.clone() };
     let _ = std::fs::create_dir_all(crate::config::dir());
-    write_private(&endpoint_path(), serde_json::to_string(&ep).unwrap_or_default().as_bytes())?;
+    let written = serde_json::to_string(&ep).unwrap_or_default();
+    write_private(&endpoint_path(), written.as_bytes())?;
+    let _ = WRITTEN.set(written);
 
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
@@ -103,8 +105,15 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     opts.open(path)?.write_all(bytes)
 }
 
+static WRITTEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Remove our endpoint file, unless another instance (e.g. the one an update just started)
+/// has replaced it with its own.
 pub fn forget() {
-    let _ = std::fs::remove_file(endpoint_path());
+    let ours = WRITTEN.get().is_some_and(|w| std::fs::read_to_string(endpoint_path()).is_ok_and(|s| &s == w));
+    if ours {
+        let _ = std::fs::remove_file(endpoint_path());
+    }
 }
 
 const USAGE: &str = "usage: jetboost ctl <command> [args]

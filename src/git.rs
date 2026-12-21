@@ -33,6 +33,9 @@ pub enum GitMsg {
     Harnesses(Vec<String>),
     PauseCheck { id: u64, busy: bool },
     AskStar,
+    /// Ok(Some) = a newer release; manual = the user pressed "Check for updates"
+    Update { result: Result<Option<crate::update::Release>, String>, manual: bool },
+    Updated(Result<crate::update::Outcome, String>),
     Info(String),
     Error(String),
 }
