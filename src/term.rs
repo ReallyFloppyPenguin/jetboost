@@ -1,0 +1,550 @@
+//! A small, fast terminal widget: portable-pty for the process, vt100 for screen state,
+//! egui painter for rendering. One reader thread per terminal; the UI thread only paints.
+
+use eframe::egui::{self, Color32, FontId, Pos2, Rect, Sense, Vec2};
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
+
+pub fn now_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// An agent counts as "working" while it produced output within this window.
+const WORKING_WINDOW_MS: u64 = 1500;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Status {
+    Working,
+    Idle,
+    Exited,
+}
+
+type Writer = Arc<Mutex<Box<dyn Write + Send>>>;
+
+pub struct Terminal {
+    pub id: u64,
+    pub wt: PathBuf,
+    pub title: String,
+    parser: Arc<Mutex<vt100::Parser>>,
+    writer: Writer,
+    master: Box<dyn MasterPty + Send>,
+    child: Box<dyn Child + Send + Sync>,
+    last_output: Arc<AtomicU64>,
+    last_input: u64,
+    eof: Arc<AtomicBool>,
+    exited: bool,
+    /// set when the agent goes Working -> Idle while not being looked at
+    pub attention: bool,
+    was_working: bool,
+    size: (u16, u16),
+    sel: Option<((u16, u16), (u16, u16))>,
+}
+
+pub struct SpawnSpec {
+    pub id: u64,
+    pub wt: PathBuf,
+    pub title: String,
+    pub shell: String,
+    /// None = interactive shell; Some(cmd) = run cmd, then drop into a shell
+    pub command: Option<String>,
+    pub rows: u16,
+    pub cols: u16,
+    pub scrollback: usize,
+}
+
+impl Terminal {
+    pub fn spawn(spec: SpawnSpec, ctx: egui::Context) -> Result<Self, String> {
+        let size = PtySize { rows: spec.rows.max(2), cols: spec.cols.max(10), pixel_width: 0, pixel_height: 0 };
+        let pair = native_pty_system().openpty(size).map_err(|e| e.to_string())?;
+
+        let mut cmd = CommandBuilder::new(&spec.shell);
+        if let Some(c) = spec.command.as_deref().filter(|c| !c.trim().is_empty()) {
+            if cfg!(windows) {
+                cmd.args(["-NoLogo", "-NoExit", "-Command", c]);
+            } else {
+                // -i loads the user's rc file (nvm, PATH tweaks...) so agents installed there resolve.
+                let script = format!("{c}; exec {}", spec.shell);
+                cmd.args(["-i", "-c", script.as_str()]);
+            }
+        } else if cfg!(windows) {
+            cmd.arg("-NoLogo");
+        }
+        cmd.cwd(&spec.wt);
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        cmd.env("KESTREL_WORKTREE", &spec.wt);
+
+        let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
+        drop(pair.slave);
+        let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
+        let writer: Writer = Arc::new(Mutex::new(pair.master.take_writer().map_err(|e| e.to_string())?));
+
+        let parser = Arc::new(Mutex::new(vt100::Parser::new(size.rows, size.cols, spec.scrollback)));
+        let last_output = Arc::new(AtomicU64::new(now_ms()));
+        let eof = Arc::new(AtomicBool::new(false));
+
+        {
+            let (parser, writer, last_output, eof) = (parser.clone(), writer.clone(), last_output.clone(), eof.clone());
+            std::thread::Builder::new()
+                .name(format!("pty-{}", spec.id))
+                .spawn(move || {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    loop {
+                        match reader.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                let replies = {
+                                    let mut p = parser.lock().unwrap();
+                                    feed(&mut p, &buf[..n])
+                                };
+                                if !replies.is_empty() {
+                                    let mut w = writer.lock().unwrap();
+                                    let _ = w.write_all(&replies);
+                                    let _ = w.flush();
+                                }
+                                last_output.store(now_ms(), Ordering::Relaxed);
+                                ctx.request_repaint();
+                            }
+                        }
+                    }
+                    eof.store(true, Ordering::Relaxed);
+                    ctx.request_repaint();
+                })
+                .map_err(|e| e.to_string())?;
+        }
+
+        Ok(Self {
+            id: spec.id,
+            wt: spec.wt,
+            title: spec.title,
+            parser,
+            writer,
+            master: pair.master,
+            child,
+            last_output,
+            last_input: 0,
+            eof,
+            exited: false,
+            attention: false,
+            was_working: false,
+            size: (size.rows, size.cols),
+            sel: None,
+        })
+    }
+
+    pub fn write(&mut self, bytes: &[u8]) {
+        self.last_input = now_ms();
+        let mut w = self.writer.lock().unwrap();
+        let _ = w.write_all(bytes);
+        let _ = w.flush();
+    }
+
+    /// Poll process state; returns true when the terminal just went from Working to Idle.
+    pub fn tick(&mut self) -> bool {
+        if !self.exited && (self.eof.load(Ordering::Relaxed) || matches!(self.child.try_wait(), Ok(Some(_)))) {
+            self.exited = true;
+        }
+        let working = self.status() == Status::Working;
+        let finished = self.was_working && !working;
+        self.was_working = working;
+        finished
+    }
+
+    pub fn status(&self) -> Status {
+        if self.exited {
+            return Status::Exited;
+        }
+        let last = self.last_output.load(Ordering::Relaxed);
+        let now = now_ms();
+        // Output that is just the echo of our own typing doesn't count as the agent working.
+        let echo = last.saturating_sub(self.last_input) < 300;
+        if now.saturating_sub(last) < WORKING_WINDOW_MS && !echo {
+            Status::Working
+        } else {
+            Status::Idle
+        }
+    }
+
+    fn resize(&mut self, rows: u16, cols: u16) {
+        if (rows, cols) == self.size || rows < 2 || cols < 10 {
+            return;
+        }
+        self.size = (rows, cols);
+        self.parser.lock().unwrap().set_size(rows, cols);
+        let _ = self.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
+        self.sel = None;
+    }
+
+    pub fn grid(&self) -> (u16, u16) {
+        self.size
+    }
+
+    pub fn kill(&mut self) {
+        let _ = self.child.kill();
+    }
+
+    /// Draw the terminal into the remaining space of `ui` and handle its input.
+    pub fn ui(&mut self, ui: &mut egui::Ui, font_size: f32, focus_now: bool) {
+        let font = FontId::monospace(font_size);
+        let (cw, ch) = ui.fonts(|f| (f.glyph_width(&font, 'M'), f.row_height(&font)));
+        let avail = ui.available_size();
+        let (rect, resp) = ui.allocate_exact_size(avail, Sense::click_and_drag());
+        let pad = 6.0;
+        let inner = rect.shrink(pad);
+        let cols = ((inner.width() / cw).floor() as u16).max(10);
+        let rows = ((inner.height() / ch).floor() as u16).max(2);
+        self.resize(rows, cols);
+
+        if focus_now || resp.clicked() || resp.drag_started() {
+            resp.request_focus();
+        }
+        let focused = resp.has_focus();
+        if focused {
+            ui.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    resp.id,
+                    egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true },
+                )
+            });
+        }
+
+        let cell_at = |p: Pos2| -> (u16, u16) {
+            let c = ((p.x - inner.left()) / cw).floor().clamp(0.0, cols as f32 - 1.0) as u16;
+            let r = ((p.y - inner.top()) / ch).floor().clamp(0.0, rows as f32 - 1.0) as u16;
+            (r, c)
+        };
+        if resp.drag_started() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let c = cell_at(p);
+                self.sel = Some((c, c));
+            }
+        } else if resp.dragged() {
+            if let (Some(p), Some((a, _))) = (resp.interact_pointer_pos(), self.sel) {
+                self.sel = Some((a, cell_at(p)));
+            }
+        } else if resp.clicked() {
+            self.sel = None;
+        }
+
+        if resp.hovered() {
+            let scroll = ui.input(|i| i.raw_scroll_delta.y);
+            if scroll != 0.0 {
+                self.scroll(scroll, ch);
+            }
+        }
+        if focused {
+            self.handle_input(ui);
+        }
+
+        self.paint(ui, rect, inner, &font, cw, ch, focused);
+    }
+
+    fn scroll(&mut self, delta: f32, ch: f32) {
+        let lines = ((delta.abs() / ch).ceil() as usize).max(1);
+        let alt = self.parser.lock().unwrap().screen().alternate_screen();
+        if alt {
+            // full-screen apps: translate wheel to arrow keys
+            let key: &[u8] = if delta > 0.0 { b"\x1b[A" } else { b"\x1b[B" };
+            let bytes = key.repeat(lines.min(5));
+            self.write(&bytes);
+        } else {
+            let mut p = self.parser.lock().unwrap();
+            let cur = p.screen().scrollback();
+            let next = if delta > 0.0 { cur + lines * 3 } else { cur.saturating_sub(lines * 3) };
+            p.set_scrollback(next);
+        }
+    }
+
+    fn selection_text(&self) -> Option<String> {
+        let ((r1, c1), (r2, c2)) = self.sel?;
+        let (a, b) = if (r1, c1) <= (r2, c2) { ((r1, c1), (r2, c2)) } else { ((r2, c2), (r1, c1)) };
+        if a == b {
+            return None;
+        }
+        let p = self.parser.lock().unwrap();
+        Some(p.screen().contents_between(a.0, a.1, b.0, b.1 + 1))
+    }
+
+    fn handle_input(&mut self, ui: &mut egui::Ui) {
+        let (events, app_cursor, bracketed) = {
+            let p = self.parser.lock().unwrap();
+            let s = p.screen();
+            (ui.input(|i| i.events.clone()), s.application_cursor(), s.bracketed_paste())
+        };
+        let mut out: Vec<u8> = Vec::new();
+        for ev in events {
+            match ev {
+                egui::Event::Text(t) => out.extend_from_slice(t.as_bytes()),
+                egui::Event::Paste(t) => {
+                    let t = t.replace("\r\n", "\r").replace('\n', "\r");
+                    if bracketed {
+                        out.extend_from_slice(b"\x1b[200~");
+                        out.extend_from_slice(t.as_bytes());
+                        out.extend_from_slice(b"\x1b[201~");
+                    } else {
+                        out.extend_from_slice(t.as_bytes());
+                    }
+                }
+                // egui turns Ctrl+C / Ctrl+X into Copy / Cut: copy if there's a selection, else forward the signal.
+                egui::Event::Copy => match self.selection_text() {
+                    Some(text) => {
+                        ui.output_mut(|o| o.copied_text = text);
+                        self.sel = None;
+                    }
+                    None => out.push(0x03),
+                },
+                egui::Event::Cut => out.push(0x18),
+                egui::Event::Key { key, pressed: true, modifiers, .. } => {
+                    if let Some(b) = key_bytes(key, modifiers, app_cursor) {
+                        out.extend_from_slice(&b);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !out.is_empty() {
+            self.sel = None;
+            self.parser.lock().unwrap().set_scrollback(0);
+            self.write(&out);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint(&self, ui: &egui::Ui, rect: Rect, inner: Rect, font: &FontId, cw: f32, ch: f32, focused: bool) {
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0, DEFAULT_BG);
+
+        let p = self.parser.lock().unwrap();
+        let screen = p.screen();
+        let (rows, cols) = screen.size();
+        let sel = self.sel.map(|((r1, c1), (r2, c2))| {
+            if (r1, c1) <= (r2, c2) { ((r1, c1), (r2, c2)) } else { ((r2, c2), (r1, c1)) }
+        });
+        let in_sel = |r: u16, c: u16| match sel {
+            Some((a, b)) if a != b => (r, c) >= a && (r, c) <= b,
+            _ => false,
+        };
+
+        let mut run = String::new();
+        for r in 0..rows {
+            let y = inner.top() + r as f32 * ch;
+            let mut run_start = 0u16;
+            let mut run_color = DEFAULT_FG;
+            run.clear();
+            let flush = |run: &mut String, start: u16, color: Color32| {
+                if !run.trim().is_empty() {
+                    let g = painter.layout_no_wrap(run.clone(), font.clone(), color);
+                    painter.galley(Pos2::new(inner.left() + start as f32 * cw, y), g, color);
+                }
+                run.clear();
+            };
+            for c in 0..cols {
+                let Some(cell) = screen.cell(r, c) else { continue };
+                if cell.is_wide_continuation() {
+                    continue;
+                }
+                let (mut fg, mut bg) = (color(cell.fgcolor(), true), color(cell.bgcolor(), false));
+                if cell.bold() {
+                    fg = brighten(cell.fgcolor(), fg);
+                }
+                if cell.inverse() {
+                    std::mem::swap(&mut fg, &mut bg);
+                }
+                if in_sel(r, c) {
+                    bg = SELECTION_BG;
+                }
+                let w = if cell.is_wide() { 2.0 } else { 1.0 };
+                if bg != DEFAULT_BG {
+                    let x = inner.left() + c as f32 * cw;
+                    painter.rect_filled(Rect::from_min_size(Pos2::new(x, y), Vec2::new(cw * w, ch)), 0.0, bg);
+                }
+                let txt = cell.contents();
+                let ascii = txt.len() <= 1 && !cell.is_wide();
+                if !ascii || fg != run_color {
+                    flush(&mut run, run_start, run_color);
+                    run_start = c;
+                    run_color = fg;
+                }
+                if txt.is_empty() {
+                    run.push(' ');
+                } else {
+                    run.push_str(&txt);
+                }
+                if !ascii {
+                    // wide/complex glyphs are placed on their own so the grid never drifts
+                    flush(&mut run, run_start, run_color);
+                    run_start = c + 1;
+                }
+            }
+            flush(&mut run, run_start, run_color);
+        }
+
+        if !screen.hide_cursor() && screen.scrollback() == 0 {
+            let (cr, cc) = screen.cursor_position();
+            let pos = Pos2::new(inner.left() + cc as f32 * cw, inner.top() + cr as f32 * ch);
+            let r = Rect::from_min_size(pos, Vec2::new(cw, ch));
+            if focused {
+                painter.rect_filled(r, 0.0, CURSOR.gamma_multiply(0.75));
+            } else {
+                painter.rect_stroke(r, 0.0, egui::Stroke::new(1.0_f32, CURSOR));
+            }
+        }
+        if screen.scrollback() > 0 {
+            let label = format!("↑ {} lines", screen.scrollback());
+            painter.text(rect.right_top() + Vec2::new(-10.0, 8.0), egui::Align2::RIGHT_TOP, label, FontId::proportional(11.0), Color32::from_gray(150));
+        }
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+    }
+}
+
+/// Feed bytes to the parser, answering terminal queries (cursor position, device attributes,
+/// colour queries) that TUI apps like Codex/Claude Code send at startup and may wait on.
+fn feed(p: &mut vt100::Parser, data: &[u8]) -> Vec<u8> {
+    const QUERIES: &[&[u8]] = &[b"\x1b[6n", b"\x1b[5n", b"\x1b[c", b"\x1b[0c", b"\x1b[>c", b"\x1b[>0c", b"\x1b]10;?", b"\x1b]11;?"];
+    let mut replies = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < data.len() {
+        if data[i] == 0x1b {
+            if let Some(q) = QUERIES.iter().find(|q| data[i..].starts_with(q)) {
+                let end = i + q.len();
+                p.process(&data[start..end]);
+                start = end;
+                match *q {
+                    b"\x1b[6n" => {
+                        let (r, c) = p.screen().cursor_position();
+                        replies.extend_from_slice(format!("\x1b[{};{}R", r + 1, c + 1).as_bytes());
+                    }
+                    b"\x1b[5n" => replies.extend_from_slice(b"\x1b[0n"),
+                    b"\x1b[c" | b"\x1b[0c" => replies.extend_from_slice(b"\x1b[?62;22c"),
+                    b"\x1b[>c" | b"\x1b[>0c" => replies.extend_from_slice(b"\x1b[>0;10;0c"),
+                    b"\x1b]10;?" => replies.extend_from_slice(b"\x1b]10;rgb:e2e2/e8e8/f0f0\x1b\\"),
+                    _ => replies.extend_from_slice(b"\x1b]11;rgb:0b0b/1111/2020\x1b\\"),
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    p.process(&data[start..]);
+    replies
+}
+
+fn key_bytes(key: egui::Key, m: egui::Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
+    use egui::Key as K;
+    let arrow = |c: u8| -> Vec<u8> {
+        let modn = 1 + (m.shift as u8) + 2 * (m.alt as u8) + 4 * (m.ctrl as u8);
+        if modn > 1 {
+            format!("\x1b[1;{}{}", modn, c as char).into_bytes()
+        } else if app_cursor {
+            vec![0x1b, b'O', c]
+        } else {
+            vec![0x1b, b'[', c]
+        }
+    };
+    let tilde = |n: u8| format!("\x1b[{n}~").into_bytes();
+    let b = match key {
+        K::Enter if m.shift || m.alt => b"\x1b\r".to_vec(), // newline in Claude Code / Codex prompts
+        K::Enter => b"\r".to_vec(),
+        K::Tab if m.shift => b"\x1b[Z".to_vec(),
+        K::Tab => b"\t".to_vec(),
+        K::Backspace if m.ctrl || m.alt => b"\x1b\x7f".to_vec(),
+        K::Backspace => b"\x7f".to_vec(),
+        K::Escape => b"\x1b".to_vec(),
+        K::ArrowUp => arrow(b'A'),
+        K::ArrowDown => arrow(b'B'),
+        K::ArrowRight => arrow(b'C'),
+        K::ArrowLeft => arrow(b'D'),
+        K::Home => arrow(b'H'),
+        K::End => arrow(b'F'),
+        K::PageUp => tilde(5),
+        K::PageDown => tilde(6),
+        K::Insert => tilde(2),
+        K::Delete => tilde(3),
+        K::F1 => b"\x1bOP".to_vec(),
+        K::F2 => b"\x1bOQ".to_vec(),
+        K::F3 => b"\x1bOR".to_vec(),
+        K::F4 => b"\x1bOS".to_vec(),
+        K::F5 => tilde(15),
+        K::F6 => tilde(17),
+        K::F7 => tilde(18),
+        K::F8 => tilde(19),
+        K::F9 => tilde(20),
+        K::F10 => tilde(21),
+        K::F11 => tilde(23),
+        K::F12 => tilde(24),
+        K::Space if m.ctrl => vec![0],
+        K::OpenBracket if m.ctrl => vec![0x1b],
+        K::Backslash if m.ctrl => vec![0x1c],
+        K::CloseBracket if m.ctrl => vec![0x1d],
+        _ => {
+            let name = key.name();
+            let letter = name.len() == 1 && name.as_bytes()[0].is_ascii_alphabetic();
+            if letter && m.ctrl && !m.shift && !m.mac_cmd {
+                vec![name.as_bytes()[0].to_ascii_lowercase() & 0x1f]
+            } else {
+                return None;
+            }
+        }
+    };
+    Some(b)
+}
+
+// ---- colours -------------------------------------------------------------------------------
+
+pub const DEFAULT_BG: Color32 = Color32::from_rgb(0x0b, 0x11, 0x20);
+const DEFAULT_FG: Color32 = Color32::from_rgb(0xe2, 0xe8, 0xf0);
+const CURSOR: Color32 = Color32::from_rgb(0x22, 0xc5, 0x5e);
+const SELECTION_BG: Color32 = Color32::from_rgb(0x33, 0x41, 0x55);
+
+const ANSI: [(u8, u8, u8); 16] = [
+    (0x1d, 0x20, 0x26), (0xe0, 0x6c, 0x75), (0x98, 0xc3, 0x79), (0xe5, 0xc0, 0x7b),
+    (0x61, 0xaf, 0xef), (0xc6, 0x78, 0xdd), (0x56, 0xb6, 0xc2), (0xab, 0xb2, 0xbf),
+    (0x5c, 0x63, 0x70), (0xf0, 0x87, 0x8f), (0xb5, 0xdd, 0x96), (0xf2, 0xd3, 0x9b),
+    (0x82, 0xc4, 0xff), (0xdb, 0x9b, 0xf0), (0x7f, 0xd4, 0xdd), (0xf0, 0xf2, 0xf5),
+];
+
+fn idx_color(i: u8) -> Color32 {
+    match i {
+        0..=15 => {
+            let (r, g, b) = ANSI[i as usize];
+            Color32::from_rgb(r, g, b)
+        }
+        16..=231 => {
+            let i = i - 16;
+            let lvl = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
+            Color32::from_rgb(lvl(i / 36), lvl((i / 6) % 6), lvl(i % 6))
+        }
+        _ => {
+            let g = 8 + (i - 232) * 10;
+            Color32::from_rgb(g, g, g)
+        }
+    }
+}
+
+fn color(c: vt100::Color, fg: bool) -> Color32 {
+    match c {
+        vt100::Color::Default => if fg { DEFAULT_FG } else { DEFAULT_BG },
+        vt100::Color::Idx(i) => idx_color(i),
+        vt100::Color::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
+    }
+}
+
+fn brighten(c: vt100::Color, current: Color32) -> Color32 {
+    match c {
+        vt100::Color::Idx(i) if i < 8 => idx_color(i + 8),
+        vt100::Color::Default => Color32::WHITE,
+        _ => current,
+    }
+}

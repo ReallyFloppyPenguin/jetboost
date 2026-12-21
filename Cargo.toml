@@ -1,0 +1,32 @@
+[package]
+name = "kestrel"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight native Agent Development Environment (ADE): run Claude Code, Codex, Gemini CLI and other AI coding agents in parallel git worktrees"
+license = "MIT"
+repository = "https://github.com/ReallyFloppyPenguin/kestrel"
+homepage = "https://reallyfloppypenguin.github.io/kestrel/"
+readme = "README.md"
+keywords = ["ai-agents", "claude-code", "git-worktree", "terminal", "developer-tools"]
+categories = ["development-tools", "command-line-utilities", "gui"]
+
+[dependencies]
+# GUI: immediate-mode, single binary, no webview. Accessibility/persistence features off to stay small.
+eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
+# Cross-platform pseudo-terminals (Unix PTY + Windows ConPTY)
+portable-pty = "0.8"
+# Terminal state machine (VT100/xterm escape parsing)
+vt100 = "=0.15.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "5"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev.package."*"]
+opt-level = 2
