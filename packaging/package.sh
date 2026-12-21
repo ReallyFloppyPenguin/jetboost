@@ -39,7 +39,7 @@ Version: $V
 Section: devel
 Priority: optional
 Architecture: amd64
-Depends: libc6 (>= 2.35), git, libgl1, libxkbcommon0
+Depends: libc6 (>= 2.35), git, libgl1, libxkbcommon0, libxkbcommon-x11-0
 Recommends: libxcursor1, libxrandr2, libxi6, libwayland-client0
 Suggests: gh
 Installed-Size: $(du -k $B | cut -f1)
