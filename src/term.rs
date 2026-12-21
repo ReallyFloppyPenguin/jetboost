@@ -77,7 +77,7 @@ impl Terminal {
         cmd.cwd(&spec.wt);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
-        cmd.env("KESTREL_WORKTREE", &spec.wt);
+        cmd.env("JETBOOST_WORKTREE", &spec.wt);
 
         let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
         drop(pair.slave);
@@ -191,7 +191,11 @@ impl Terminal {
     /// Draw the terminal into the remaining space of `ui` and handle its input.
     pub fn ui(&mut self, ui: &mut egui::Ui, font_size: f32, focus_now: bool) {
         let font = FontId::monospace(font_size);
-        let (cw, ch) = ui.fonts(|f| (f.glyph_width(&font, 'M'), f.row_height(&font)));
+        // measure the real advance over many glyphs: egui rounds per-glyph advances to pixels
+        let (cw, ch) = ui.fonts(|f| {
+            let w = f.layout_no_wrap("M".repeat(100), font.clone(), Color32::WHITE).size().x / 100.0;
+            (w, f.row_height(&font))
+        });
         let avail = ui.available_size();
         let (rect, resp) = ui.allocate_exact_size(avail, Sense::click_and_drag());
         let pad = 6.0;
@@ -395,7 +399,7 @@ impl Terminal {
             }
         }
         if screen.scrollback() > 0 {
-            let label = format!("↑ {} lines", screen.scrollback());
+            let label = format!("scrolled back {} lines", screen.scrollback());
             painter.text(rect.right_top() + Vec2::new(-10.0, 8.0), egui::Align2::RIGHT_TOP, label, FontId::proportional(11.0), Color32::from_gray(150));
         }
     }
@@ -428,8 +432,8 @@ fn feed(p: &mut vt100::Parser, data: &[u8]) -> Vec<u8> {
                     b"\x1b[5n" => replies.extend_from_slice(b"\x1b[0n"),
                     b"\x1b[c" | b"\x1b[0c" => replies.extend_from_slice(b"\x1b[?62;22c"),
                     b"\x1b[>c" | b"\x1b[>0c" => replies.extend_from_slice(b"\x1b[>0;10;0c"),
-                    b"\x1b]10;?" => replies.extend_from_slice(b"\x1b]10;rgb:e2e2/e8e8/f0f0\x1b\\"),
-                    _ => replies.extend_from_slice(b"\x1b]11;rgb:0b0b/1111/2020\x1b\\"),
+                    b"\x1b]10;?" => replies.extend_from_slice(b"\x1b]10;rgb:e5e5/e5e5/e5e5\x1b\\"),
+                    _ => replies.extend_from_slice(b"\x1b]11;rgb:0000/0000/0000\x1b\\"),
                 }
                 i = end;
                 continue;
@@ -503,10 +507,10 @@ fn key_bytes(key: egui::Key, m: egui::Modifiers, app_cursor: bool) -> Option<Vec
 
 // ---- colours -------------------------------------------------------------------------------
 
-pub const DEFAULT_BG: Color32 = Color32::from_rgb(0x0b, 0x11, 0x20);
-const DEFAULT_FG: Color32 = Color32::from_rgb(0xe2, 0xe8, 0xf0);
-const CURSOR: Color32 = Color32::from_rgb(0x22, 0xc5, 0x5e);
-const SELECTION_BG: Color32 = Color32::from_rgb(0x33, 0x41, 0x55);
+pub const DEFAULT_BG: Color32 = Color32::from_rgb(0x00, 0x00, 0x00);
+const DEFAULT_FG: Color32 = Color32::from_rgb(0xe5, 0xe5, 0xe5);
+const CURSOR: Color32 = Color32::from_rgb(0xfa, 0xfa, 0xfa);
+const SELECTION_BG: Color32 = Color32::from_rgb(0x40, 0x40, 0x40);
 
 const ANSI: [(u8, u8, u8); 16] = [
     (0x1d, 0x20, 0x26), (0xe0, 0x6c, 0x75), (0x98, 0xc3, 0x79), (0xe5, 0xc0, 0x7b),

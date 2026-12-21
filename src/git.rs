@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug)]
 pub struct Worktree {
@@ -81,22 +82,51 @@ fn parse_worktrees(s: &str) -> Vec<Worktree> {
     out
 }
 
+fn parse_status(s: &str) -> (String, Vec<FileChange>) {
+    let mut lines = s.lines();
+    let branch_line = lines.next().unwrap_or("").trim_start_matches("## ").to_string();
+    let files = lines
+        .filter(|l| l.len() > 3)
+        .map(|l| {
+            let path = l[3..].to_string();
+            // renames are shown as "old -> new"
+            let path = path.rsplit(" -> ").next().unwrap_or(&path).trim_matches('"').to_string();
+            FileChange { code: l[..2].to_string(), path }
+        })
+        .collect();
+    (branch_line, files)
+}
+
+const STATUS_ARGS: &[&str] = &["status", "--porcelain=v1", "-b", "-uall"];
+
+/// One-off status fetch (used right after the selection changes).
 pub fn status(wt: PathBuf, tx: Sender<GitMsg>, ctx: eframe::egui::Context) {
     spawn(move || {
-        let s = git(&wt, &["status", "--porcelain=v1", "-b", "-uall"]).unwrap_or_default();
-        let mut lines = s.lines();
-        let branch_line = lines.next().unwrap_or("").trim_start_matches("## ").to_string();
-        let files = lines
-            .filter(|l| l.len() > 3)
-            .map(|l| {
-                let path = l[3..].to_string();
-                // renames are shown as "old -> new"
-                let path = path.rsplit(" -> ").next().unwrap_or(&path).trim_matches('"').to_string();
-                FileChange { code: l[..2].to_string(), path }
-            })
-            .collect();
+        let (branch_line, files) = parse_status(&git(&wt, STATUS_ARGS).unwrap_or_default());
         let _ = tx.send(GitMsg::Status { wt, branch_line, files });
         ctx.request_repaint();
+    });
+}
+
+/// Background watcher: polls the selected worktree every few seconds and wakes the UI
+/// only when the status actually changed, so an idle window never redraws.
+pub fn watch_status(target: Arc<Mutex<Option<PathBuf>>>, tx: Sender<GitMsg>, ctx: eframe::egui::Context) {
+    spawn(move || {
+        let mut last: Option<(PathBuf, String)> = None;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            let Some(wt) = target.lock().unwrap().clone() else { continue };
+            let raw = git(&wt, STATUS_ARGS).unwrap_or_default();
+            if last.as_ref().is_some_and(|(p, r)| *p == wt && *r == raw) {
+                continue;
+            }
+            let (branch_line, files) = parse_status(&raw);
+            last = Some((wt.clone(), raw));
+            if tx.send(GitMsg::Status { wt, branch_line, files }).is_err() {
+                break;
+            }
+            ctx.request_repaint();
+        }
     });
 }
 

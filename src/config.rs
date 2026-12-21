@@ -51,7 +51,7 @@ impl Default for Config {
             ],
             shell: String::new(),
             font_size: 13.5,
-            workspace_dir: dirs::home_dir().unwrap_or_default().join("kestrel-workspaces"),
+            workspace_dir: dirs::home_dir().unwrap_or_default().join("jetboost-workspaces"),
             editor: "code".into(),
             notify: true,
             scrollback: 10_000,
@@ -60,7 +60,7 @@ impl Default for Config {
 }
 
 fn path() -> Option<PathBuf> {
-    Some(dirs::config_dir()?.join("kestrel").join("config.json"))
+    Some(dirs::config_dir()?.join("jetboost").join("config.json"))
 }
 
 impl Config {

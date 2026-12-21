@@ -10,31 +10,50 @@ use git::{FileChange, GitMsg, Worktree};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use term::{now_ms, SpawnSpec, Status, Terminal};
 
-// Palette: slate dark + a single green accent ("code dark, run green").
-const BG: Color32 = Color32::from_rgb(0x0f, 0x17, 0x2a);
-const SURFACE: Color32 = Color32::from_rgb(0x1b, 0x23, 0x36);
-const LINE: Color32 = Color32::from_rgb(0x1e, 0x29, 0x3b);
-const FG: Color32 = Color32::from_rgb(0xf8, 0xfa, 0xfc);
-const GREEN: Color32 = Color32::from_rgb(0x22, 0xc5, 0x5e);
-const AMBER: Color32 = Color32::from_rgb(0xf5, 0x9e, 0x0b);
-const RED: Color32 = Color32::from_rgb(0xef, 0x44, 0x44);
-const MUTED: Color32 = Color32::from_rgb(0x94, 0xa3, 0xb8);
-const IDLE: Color32 = Color32::from_rgb(0x64, 0x74, 0x8b);
-const DIM: Color32 = Color32::from_rgb(0x33, 0x41, 0x55);
+// Palette: black and white. Meaning is carried by shape and brightness, never by hue.
+const BG: Color32 = Color32::from_rgb(0x0a, 0x0a, 0x0a);
+const SURFACE: Color32 = Color32::from_rgb(0x17, 0x17, 0x17);
+const LINE: Color32 = Color32::from_rgb(0x26, 0x26, 0x26);
+const FG: Color32 = Color32::from_rgb(0xfa, 0xfa, 0xfa);
+const MUTED: Color32 = Color32::from_rgb(0xa3, 0xa3, 0xa3);
+const IDLE: Color32 = Color32::from_rgb(0x73, 0x73, 0x73);
+const DIM: Color32 = Color32::from_rgb(0x40, 0x40, 0x40);
+
+/// How an agent or worktree is doing, drawn as a dot.
+#[derive(Clone, Copy, PartialEq)]
+enum Dot {
+    Working,   // solid white
+    Attention, // white ring: finished, waiting for you
+    Idle,      // grey
+    Off,       // dim
+}
+
+fn draw_dot(ui: &mut egui::Ui, dot: Dot) {
+    let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, ui.spacing().interact_size.y), egui::Sense::hover());
+    let c = r.center() + egui::vec2(0.0, 1.0);
+    let p = ui.painter();
+    match dot {
+        Dot::Working => p.circle_filled(c, 3.5, FG),
+        Dot::Attention => p.circle_stroke(c, 3.6, egui::Stroke::new(1.6_f32, FG)),
+        Dot::Idle => p.circle_filled(c, 3.0, IDLE),
+        Dot::Off => p.circle_filled(c, 2.5, DIM),
+    };
+}
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Kestrel")
-            .with_app_id("kestrel")
+            .with_title("Jetboost")
+            .with_app_id("jetboost")
             .with_inner_size([1360.0, 860.0])
             .with_min_inner_size([720.0, 420.0]),
         vsync: true,
         ..Default::default()
     };
-    eframe::run_native("Kestrel", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    eframe::run_native("Jetboost", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
 }
 
 struct NewWt {
@@ -83,8 +102,7 @@ struct App {
 
     show_changes: bool,
     status: HashMap<PathBuf, (String, Vec<FileChange>)>,
-    status_inflight: bool,
-    last_status: u64,
+    watched: Arc<Mutex<Option<PathBuf>>>,
     last_list: u64,
     diff: Option<(PathBuf, String, String)>,
 
@@ -115,8 +133,7 @@ impl App {
             grid: (32, 110),
             show_changes: true,
             status: HashMap::new(),
-            status_inflight: false,
-            last_status: 0,
+            watched: Arc::new(Mutex::new(None)),
             last_list: 0,
             diff: None,
             add_repo: None,
@@ -126,7 +143,7 @@ impl App {
             toast: None,
             title: String::new(),
         };
-        // `kestrel <path>` opens (and remembers) that repository, like `code .`
+        // `jetboost <path>` opens (and remembers) that repository, like `code .`
         if let Some(arg) = std::env::args().nth(1) {
             let dir = expand_tilde(&arg);
             if let Ok(top) = git::git(&dir, &["rev-parse", "--show-toplevel"]) {
@@ -146,6 +163,7 @@ impl App {
             }
         }
         app.refresh_all(&cc.egui_ctx);
+        git::watch_status(app.watched.clone(), app.tx.clone(), cc.egui_ctx.clone());
         app
     }
 
@@ -240,7 +258,6 @@ impl App {
                     }
                 },
                 GitMsg::Status { wt, branch_line, files } => {
-                    self.status_inflight = false;
                     self.status.insert(wt, (branch_line, files));
                 }
                 GitMsg::Diff { wt, file, text } => self.diff = Some((wt, file, text)),
@@ -270,7 +287,6 @@ impl App {
                 Action::Select(repo, wt) => {
                     if self.selected.as_ref().map(|s| &s.1) != Some(&wt) {
                         self.diff = None;
-                        self.last_status = 0;
                     }
                     self.selected = Some((repo, wt));
                     self.focus_term = true;
@@ -288,7 +304,7 @@ impl App {
                     self.remove_wt = Some(RemoveWt { repo, path: wt.path, branch: wt.branch, force: false, delete_branch: false })
                 }
                 Action::RemoveRepo(repo) => {
-                    // running terminals keep going; Kestrel just stops listing the repo
+                    // running terminals keep going; Jetboost just stops listing the repo
                     self.cfg.repos.retain(|r| r.path != repo);
                     self.worktrees.remove(&repo);
                     if self.selected.as_ref().is_some_and(|(r, _)| *r == repo) {
@@ -318,8 +334,8 @@ impl App {
     fn sidebar(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>, open_add: &mut bool, open_settings: &mut bool) {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("◆").color(GREEN));
-            ui.label(RichText::new("kestrel").monospace().strong().color(FG));
+            ui.add_space(4.0);
+            ui.label(RichText::new("Jetboost").strong().size(15.0).color(FG));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("⚙").on_hover_text("Settings").clicked() {
                     *open_settings = true;
@@ -345,8 +361,12 @@ impl App {
                 let collapsed = self.collapsed.contains(&repo.path);
                 ui.add_space(4.0);
                 let header = ui.horizontal(|ui| {
-                    let arrow = if collapsed { "▸" } else { "▾" };
-                    let r = ui.add(egui::Label::new(RichText::new(format!("{arrow} {name}")).strong()).sense(egui::Sense::click()));
+                    let (ar, ar_resp) = ui.allocate_exact_size(egui::vec2(12.0, 16.0), egui::Sense::click());
+                    chevron(ui.painter(), ar.center(), !collapsed, MUTED);
+                    let r = ui.add(egui::Label::new(RichText::new(name.as_str()).strong().color(FG)).sense(egui::Sense::click()));
+                    if ar_resp.clicked() {
+                        actions.push(Action::ToggleCollapse(repo.path.clone()));
+                    }
                     if r.clicked() {
                         actions.push(Action::ToggleCollapse(repo.path.clone()));
                     }
@@ -371,7 +391,7 @@ impl App {
                         ui.close_menu();
                     }
                     ui.separator();
-                    if ui.button("Remove from Kestrel").clicked() {
+                    if ui.button("Remove from Jetboost").clicked() {
                         actions.push(Action::RemoveRepo(repo.path.clone()));
                         ui.close_menu();
                     }
@@ -395,31 +415,33 @@ impl App {
         let attention = self.terms.iter().any(|t| t.wt == wt.path && t.attention);
         let n = self.terms.iter().filter(|t| t.wt == wt.path).count();
         let (dot, tip) = match self.wt_status(&wt.path) {
-            Some(Status::Working) => (GREEN, "agent working"),
-            _ if attention => (AMBER, "agent finished — needs your attention"),
-            Some(Status::Idle) => (IDLE, "idle"),
-            Some(Status::Exited) => (DIM, "exited"),
-            None => (DIM, "no terminals"),
+            Some(Status::Working) => (Dot::Working, "agent working"),
+            _ if attention => (Dot::Attention, "agent finished — needs your attention"),
+            Some(Status::Idle) => (Dot::Idle, "idle"),
+            Some(Status::Exited) => (Dot::Off, "exited"),
+            None => (Dot::Off, "no terminals"),
         };
         let label = if wt.branch.is_empty() { wt.head.clone() } else { wt.branch.clone() };
-        let text = if wt.is_main { format!("{label}  ·  main") } else { label };
+        let text = label;
         let resp = ui
             .horizontal(|ui| {
                 ui.add_space(10.0);
-                let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 16.0), egui::Sense::hover());
-                ui.painter().circle_filled(r.center(), 4.0, dot);
+                draw_dot(ui, dot);
                 let mut rt = RichText::new(text);
                 if attention {
                     rt = rt.strong();
                 }
                 let resp = ui.selectable_label(selected, rt);
+                if wt.is_main {
+                    ui.label(RichText::new("root").small().color(IDLE));
+                }
                 if n > 0 {
                     ui.label(RichText::new(n.to_string()).small().color(MUTED));
                 }
                 resp
             })
             .inner
-            .on_hover_text(format!("{}\n{tip}", wt.path.display()));
+            .on_hover_text(format!("{}\n{tip}", pretty_path(&wt.path)));
         if resp.clicked() {
             actions.push(Action::Select(repo.path.clone(), wt.path.clone()));
         }
@@ -442,7 +464,7 @@ impl App {
             }
             if !wt.is_main {
                 ui.separator();
-                if ui.button(RichText::new("Remove worktree…").color(RED)).clicked() {
+                if ui.button(RichText::new("Remove worktree…")).clicked() {
                     actions.push(Action::RemoveWtDialog(repo.path.clone(), wt.clone()));
                     ui.close_menu();
                 }
@@ -471,12 +493,7 @@ impl App {
                 ui.label(RichText::new("Working tree clean").color(MUTED));
             }
             for f in files {
-                let c = match f.code.trim() {
-                    "??" => GREEN,
-                    s if s.contains('D') => RED,
-                    s if s.contains('A') => GREEN,
-                    _ => AMBER,
-                };
+                let c = if f.code.contains('D') { IDLE } else { MUTED };
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("{:>2}", f.code.trim())).monospace().color(c));
                     if ui.selectable_label(selected_file == Some(f.path.as_str()), f.path.as_str()).clicked() {
@@ -490,23 +507,24 @@ impl App {
             ui.label(RichText::new(file).small().strong());
             egui::ScrollArea::both().id_salt("diff").auto_shrink([false; 2]).show(ui, |ui| {
                 let mut job = egui::text::LayoutJob::default();
+                job.wrap.max_width = f32::INFINITY;
                 let font = egui::FontId::monospace(12.0);
                 for line in text.lines().take(5000) {
-                    let color = if line.starts_with("+++") || line.starts_with("---") {
-                        MUTED
+                    // added: bright on a raised band; removed: dim; context: mid grey
+                    let (color, band) = if line.starts_with("+++") || line.starts_with("---") || line.starts_with("@@") {
+                        (IDLE, Color32::TRANSPARENT)
                     } else if line.starts_with('+') {
-                        GREEN
+                        (FG, Color32::from_rgb(0x1f, 0x1f, 0x1f))
                     } else if line.starts_with('-') {
-                        RED
-                    } else if line.starts_with("@@") {
-                        IDLE
+                        (IDLE, Color32::TRANSPARENT)
                     } else {
-                        MUTED
+                        (MUTED, Color32::TRANSPARENT)
                     };
-                    job.append(line, 0.0, egui::TextFormat::simple(font.clone(), color));
-                    job.append("\n", 0.0, egui::TextFormat::simple(font.clone(), color));
+                    let fmt = egui::TextFormat { background: band, ..egui::TextFormat::simple(font.clone(), color) };
+                    job.append(line, 0.0, fmt.clone());
+                    job.append("\n", 0.0, fmt);
                 }
-                ui.label(job);
+                ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Extend));
             });
         } else {
             ui.label(RichText::new("Select a file to see its diff").color(MUTED));
@@ -523,12 +541,16 @@ impl eframe::App for App {
         if now.saturating_sub(self.last_list) > 15_000 {
             self.refresh_all(ctx);
         }
-        if let Some((_, wt)) = &self.selected {
-            if !self.status_inflight && now.saturating_sub(self.last_status) > 2_500 {
-                self.status_inflight = true;
-                self.last_status = now;
-                git::status(wt.clone(), self.tx.clone(), ctx.clone());
-            }
+        // the watcher thread keeps the selected worktree's status fresh; fetch at once on a new selection
+        let sel = self.selected.as_ref().map(|s| s.1.clone());
+        let changed = {
+            let mut w = self.watched.lock().unwrap();
+            let changed = *w != sel;
+            *w = sel.clone();
+            changed
+        };
+        if let (true, Some(wt)) = (changed, sel) {
+            git::status(wt, self.tx.clone(), ctx.clone());
         }
 
         // agent status + attention
@@ -550,10 +572,10 @@ impl eframe::App for App {
         let working = self.terms.iter().filter(|t| t.status() == Status::Working).count();
         let waiting = self.terms.iter().filter(|t| t.attention).count();
         let title = match (working, waiting) {
-            (0, 0) => "Kestrel".to_string(),
-            (w, 0) => format!("Kestrel — {w} working"),
-            (0, a) => format!("Kestrel — {a} waiting"),
-            (w, a) => format!("Kestrel — {w} working, {a} waiting"),
+            (0, 0) => "Jetboost".to_string(),
+            (w, 0) => format!("Jetboost — {w} working"),
+            (0, a) => format!("Jetboost — {a} waiting"),
+            (w, a) => format!("Jetboost — {w} working, {a} waiting"),
         };
         if title != self.title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
@@ -615,7 +637,7 @@ impl eframe::App for App {
                         .map(|w| w.branch.clone())
                         .unwrap_or_default();
                     ui.label(RichText::new(branch).strong().color(FG));
-                    ui.label(RichText::new(wt.display().to_string()).small().color(MUTED));
+                    ui.label(RichText::new(pretty_path(&wt)).small().color(MUTED));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let n = self.status.get(&wt).map(|s| s.1.len()).unwrap_or(0);
                         if ui.selectable_label(self.show_changes, format!("Changes {n}")).on_hover_text("Ctrl/Cmd+Shift+D").clicked() {
@@ -656,7 +678,7 @@ impl eframe::App for App {
                             for (i, a) in self.cfg.agents.iter().enumerate() {
                                 let text = RichText::new(a.name.as_str()).size(14.0);
                                 let btn = if i == 0 {
-                                    egui::Button::new(text.color(BG).strong()).fill(GREEN)
+                                    egui::Button::new(text.color(Color32::BLACK).strong()).fill(FG)
                                 } else {
                                     egui::Button::new(text)
                                 };
@@ -674,13 +696,12 @@ impl eframe::App for App {
             egui::Frame::none().fill(BG).inner_margin(egui::Margin::symmetric(8.0, 4.0)).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     for (id, title, st, att) in &ids {
-                        let dot = match st {
-                            Status::Working => GREEN,
-                            _ if *att => AMBER,
-                            Status::Idle => IDLE,
-                            Status::Exited => DIM,
-                        };
-                        ui.label(RichText::new("●").color(dot).small());
+                        draw_dot(ui, match st {
+                            Status::Working => Dot::Working,
+                            _ if *att => Dot::Attention,
+                            Status::Idle => Dot::Idle,
+                            Status::Exited => Dot::Off,
+                        });
                         if ui.selectable_label(Some(*id) == active, title.as_str()).clicked() {
                             actions.push(Action::Activate(wt.clone(), *id));
                         }
@@ -718,7 +739,7 @@ impl eframe::App for App {
                 let (msg, err) = (msg.clone(), *err);
                 egui::Area::new(egui::Id::new("toast")).anchor(egui::Align2::CENTER_BOTTOM, [0.0, -18.0]).show(ctx, |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.label(RichText::new(msg).color(if err { RED } else { FG }));
+                        ui.label(RichText::new(if err { format!("Error: {msg}") } else { msg }).color(FG));
                     });
                 });
             }
@@ -726,7 +747,9 @@ impl eframe::App for App {
 
         self.apply(ctx, actions);
         let any_working = self.terms.iter().any(|t| t.status() == Status::Working);
-        ctx.request_repaint_after(std::time::Duration::from_millis(if any_working { 400 } else { 1000 }));
+        // Output already triggers repaints. While an agent works we need one more frame to notice it
+        // went idle; otherwise only a slow fallback (worktree list refresh, exits on Windows).
+        ctx.request_repaint_after(std::time::Duration::from_millis(if any_working { 600 } else { 10_000 }));
     }
 }
 
@@ -797,7 +820,7 @@ impl App {
                 ui.add(egui::TextEdit::multiline(&mut d.prompt).hint_text("Optional: what should the agent do?").desired_rows(4).desired_width(360.0));
                 ui.end_row();
             });
-            ui.label(RichText::new(format!("→ {}", dest.display())).small().color(MUTED));
+            ui.label(RichText::new(format!("Location: {}", pretty_path(&dest))).small().color(MUTED));
             ui.add_space(6.0);
             let ok = !d.branch.trim().is_empty();
             if ui.add_enabled(ok, egui::Button::new("Create worktree")).clicked() {
@@ -825,14 +848,14 @@ impl App {
         egui::Window::new("Remove worktree").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             ui.label(format!("Remove {} ?", d.path.display()));
             if running > 0 {
-                ui.label(RichText::new(format!("{running} terminal(s) in it will be closed.")).color(AMBER));
+                ui.label(RichText::new(format!("{running} terminal(s) in it will be closed.")).color(FG).strong());
             }
             ui.checkbox(&mut d.force, "Force (discard uncommitted changes)");
             if !d.branch.is_empty() && d.branch != "(detached)" {
                 ui.checkbox(&mut d.delete_branch, format!("Also delete branch '{}'", d.branch));
             }
             ui.add_space(6.0);
-            if ui.button(RichText::new("Remove").color(RED)).clicked() {
+            if ui.button(RichText::new("Remove").strong()).clicked() {
                 confirm = true;
             }
         });
@@ -926,6 +949,15 @@ impl App {
 
 // ---- helpers ------------------------------------------------------------------------------
 
+/// Show paths under the home directory as ~/...
+fn pretty_path(p: &Path) -> String {
+    match dirs::home_dir().and_then(|h| p.strip_prefix(h).ok().map(Path::to_path_buf)) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Some(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
+        None => p.display().to_string(),
+    }
+}
+
 fn expand_tilde(p: &str) -> PathBuf {
     match p.strip_prefix("~") {
         Some(rest) => dirs::home_dir().unwrap_or_default().join(rest.trim_start_matches(['/', '\\'])),
@@ -959,13 +991,24 @@ fn open_folder(path: &Path) {
     let _ = std::process::Command::new(opener).arg(path).spawn();
 }
 
+/// Small disclosure triangle: pointing down when open, right when collapsed.
+fn chevron(p: &egui::Painter, c: egui::Pos2, open: bool, color: Color32) {
+    let s = 3.5;
+    let pts = if open {
+        vec![c + egui::vec2(-s, -s * 0.6), c + egui::vec2(s, -s * 0.6), c + egui::vec2(0.0, s * 0.8)]
+    } else {
+        vec![c + egui::vec2(-s * 0.6, -s), c + egui::vec2(s * 0.8, 0.0), c + egui::vec2(-s * 0.6, s)]
+    };
+    p.add(egui::Shape::convex_polygon(pts, color, egui::Stroke::NONE));
+}
+
 fn style(ctx: &egui::Context) {
     let mut v = egui::Visuals::dark();
     v.override_text_color = None;
     v.panel_fill = BG;
     v.window_fill = SURFACE;
     v.faint_bg_color = SURFACE;
-    v.extreme_bg_color = Color32::from_rgb(0x0b, 0x11, 0x20);
+    v.extreme_bg_color = Color32::from_rgb(0x00, 0x00, 0x00);
     v.window_stroke = egui::Stroke::new(1.0_f32, LINE);
     v.window_shadow = egui::epaint::Shadow { offset: egui::vec2(0.0, 8.0), blur: 24.0, spread: 0.0, color: Color32::from_black_alpha(90) };
     v.popup_shadow = egui::epaint::Shadow { offset: egui::vec2(0.0, 4.0), blur: 12.0, spread: 0.0, color: Color32::from_black_alpha(80) };
@@ -973,8 +1016,8 @@ fn style(ctx: &egui::Context) {
     v.menu_rounding = egui::Rounding::same(8.0);
     v.selection.bg_fill = LINE;
     v.selection.stroke = egui::Stroke::new(1.0_f32, FG);
-    v.hyperlink_color = GREEN;
-    v.text_cursor.stroke = egui::Stroke::new(2.0_f32, GREEN);
+    v.hyperlink_color = FG;
+    v.text_cursor.stroke = egui::Stroke::new(2.0_f32, FG);
 
     // flat widgets: no borders, quiet fills, a slightly brighter hover
     let w = &mut v.widgets;
@@ -983,9 +1026,9 @@ fn style(ctx: &egui::Context) {
     w.inactive.bg_fill = SURFACE;
     w.inactive.weak_bg_fill = SURFACE;
     w.inactive.bg_stroke = egui::Stroke::NONE;
-    w.inactive.fg_stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(0xcb, 0xd5, 0xe1));
-    w.hovered.bg_fill = Color32::from_rgb(0x27, 0x33, 0x49);
-    w.hovered.weak_bg_fill = Color32::from_rgb(0x27, 0x33, 0x49);
+    w.inactive.fg_stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(0xd4, 0xd4, 0xd4));
+    w.hovered.bg_fill = Color32::from_rgb(0x26, 0x26, 0x26);
+    w.hovered.weak_bg_fill = Color32::from_rgb(0x26, 0x26, 0x26);
     w.hovered.bg_stroke = egui::Stroke::NONE;
     w.hovered.fg_stroke = egui::Stroke::new(1.0_f32, FG);
     w.hovered.expansion = 0.0;
