@@ -33,7 +33,7 @@ jobs:
       - name: Build and package
         id: package
         shell: bash
-        run: packaging/package.sh
+        run: bash packaging/package.sh
       - name: Smoke test the packages
         shell: bash
         run: |
