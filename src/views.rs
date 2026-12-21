@@ -705,7 +705,9 @@ fn add_project_view(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>)
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut app.repo_filter).hint_text("Filter").desired_width(300.0));
                     ui.label(RichText::new(format!("{} repositories", list.len())).small().color(IDLE));
-                    if ui.small_button("Refresh").clicked() {
+                    if app.repos_loading {
+                        ui.spinner();
+                    } else if ui.small_button("Refresh").clicked() {
                         actions.push(Action::LoadRepos);
                     }
                 });

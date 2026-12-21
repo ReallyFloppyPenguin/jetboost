@@ -2,14 +2,14 @@
 //! "star Jetboost?" prompt when they're signed in.
 
 use crate::git::GitMsg;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc::Sender;
 
 pub const JETBOOST_REPO: &str = "ReallyFloppyPenguin/jetboost";
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GhRepo {
     pub name_with_owner: String,
@@ -40,9 +40,25 @@ pub fn list_repos() -> Result<Vec<GhRepo>, String> {
     serde_json::from_str(&json).map_err(|e| e.to_string())
 }
 
+fn cache_path() -> PathBuf {
+    crate::config::dir().join("repos.json")
+}
+
+/// The list from the last successful fetch, so the page can show it instantly.
+pub fn cached_repos() -> Option<Vec<GhRepo>> {
+    serde_json::from_str(&std::fs::read_to_string(cache_path()).ok()?).ok()
+}
+
+/// Fetch the list in the background and refresh the cache.
 pub fn list_repos_async(tx: Sender<GitMsg>, ctx: eframe::egui::Context) {
     std::thread::spawn(move || {
-        let _ = tx.send(GitMsg::Repos(list_repos()));
+        let r = list_repos();
+        if let Ok(list) = &r {
+            if let Ok(json) = serde_json::to_string(list) {
+                let _ = std::fs::write(cache_path(), json);
+            }
+        }
+        let _ = tx.send(GitMsg::Repos(r));
         ctx.request_repaint();
     });
 }

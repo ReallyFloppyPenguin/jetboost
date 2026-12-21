@@ -107,6 +107,7 @@ pub struct App {
     pub add_path: String,
     pub new_name: String,
     pub repos: Option<Result<Vec<GhRepo>, String>>,
+    pub repos_loading: bool,
     pub repo_filter: String,
     pub cloning: HashSet<String>,
     pub ask_star: bool,
@@ -158,7 +159,8 @@ impl App {
             head_id: None,
             add_path: String::new(),
             new_name: String::new(),
-            repos: None,
+            repos: github::cached_repos().map(Ok),
+            repos_loading: false,
             repo_filter: String::new(),
             cloning: HashSet::new(),
             ask_star: false,
@@ -205,6 +207,8 @@ impl App {
                 ctx.request_repaint();
             });
         }
+        // fetch the repo list now, so "Add a project" has it ready
+        app.load_repos(&ctx);
         if !app.cfg.star_asked {
             github::check_star(app.tx.clone(), ctx);
         }
@@ -382,6 +386,14 @@ impl App {
         found.first().cloned()
     }
 
+    /// Refresh the GitHub repo list in the background (the cached list stays on screen meanwhile).
+    pub fn load_repos(&mut self, ctx: &egui::Context) {
+        if !self.repos_loading {
+            self.repos_loading = true;
+            github::list_repos_async(self.tx.clone(), ctx.clone());
+        }
+    }
+
     pub fn ensure_head(&mut self, ctx: &egui::Context) {
         if self.head_id.is_some_and(|id| self.terms.iter().any(|t| t.id == id)) {
             return;
@@ -511,7 +523,13 @@ impl App {
                     }
                     self.toast(format!("Added {name}"), false);
                 }
-                GitMsg::Repos(r) => self.repos = Some(r),
+                GitMsg::Repos(r) => {
+                    self.repos_loading = false;
+                    // a failed refresh keeps the list we already have
+                    if r.is_ok() || !matches!(self.repos, Some(Ok(_))) {
+                        self.repos = Some(r);
+                    }
+                }
                 GitMsg::Harnesses(h) => self.harnesses = Some(h),
                 GitMsg::PauseCheck { id, busy } => {
                     self.pause_checking.remove(&id);
@@ -656,7 +674,7 @@ impl App {
                             self.focus = self.head_id;
                         }
                         View::Board => self.focus = self.pinned.first().copied(),
-                        View::AddProject if self.repos.is_none() => github::list_repos_async(self.tx.clone(), ctx.clone()),
+                        View::AddProject => self.load_repos(ctx),
                         _ => {}
                     }
                 }
@@ -732,8 +750,10 @@ impl App {
                     github::clone(name, self.cfg.projects_dir.clone(), None, self.tx.clone(), ctx.clone());
                 }
                 Action::LoadRepos => {
-                    self.repos = None;
-                    github::list_repos_async(self.tx.clone(), ctx.clone());
+                    if matches!(self.repos, Some(Err(_))) {
+                        self.repos = None;
+                    }
+                    self.load_repos(ctx);
                 }
                 Action::RestartHead => {
                     if let Some(id) = self.head_id.take() {
