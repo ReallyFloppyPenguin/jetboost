@@ -715,7 +715,10 @@ fn add_project_view(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>)
                 for r in list.iter().filter(|r| f.is_empty() || r.name_with_owner.to_lowercase().contains(&f)).take(80) {
                     egui::Frame::none().inner_margin(egui::Margin::symmetric(0.0, 3.0)).show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
+                            // leave room on the right for the Clone button; long descriptions wrap
+                            let text_w = (ui.available_width() - 96.0).max(120.0);
+                            ui.allocate_ui_with_layout(egui::vec2(text_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                                ui.set_width(text_w);
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new(r.name_with_owner.as_str()).color(FG));
                                     if r.is_private {
@@ -723,7 +726,7 @@ fn add_project_view(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>)
                                     }
                                 });
                                 if let Some(d) = r.description.as_deref().filter(|d| !d.is_empty()) {
-                                    ui.label(RichText::new(d).small().color(MUTED));
+                                    ui.add(egui::Label::new(RichText::new(d).small().color(MUTED)).wrap());
                                 }
                             });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
