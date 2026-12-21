@@ -256,7 +256,7 @@ impl App {
         let kind = if p.as_ref().is_some_and(|p| !p.command.trim().is_empty()) { Kind::Agent } else { Kind::Shell };
         let command = p.as_ref().and_then(|p| {
             if resume && !p.resume_command.trim().is_empty() {
-                return Some(p.resume_command.clone());
+                return Some(resume_or_fresh(&p.resume_command, &p.command, &wt));
             }
             match prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(pr) if !p.prompt_template.trim().is_empty() => Some(p.prompt_template.replace("{prompt}", &shell_quote(pr))),
@@ -390,7 +390,8 @@ impl App {
         let dir = head::prepare(&self.cfg.projects_dir);
         let marker = dir.join(".started");
         let resume = head::resume_command(&harness);
-        let command = if marker.exists() && !resume.is_empty() { resume.to_string() } else { harness.clone() };
+        let command =
+            if marker.exists() && !resume.is_empty() { resume_or_fresh(resume, &harness, &dir) } else { harness.clone() };
         let _ = std::fs::write(&marker, "");
         let id = self.new_id();
         let spec = SpawnSpec {
@@ -1057,4 +1058,44 @@ fn key_bytes(name: &str) -> Option<Vec<u8>> {
         k if k.chars().count() == 1 => k.as_bytes().to_vec(),
         _ => return None,
     })
+}
+
+/// The command that reopens an agent's last conversation, falling back to a fresh session when
+/// there is none to continue (e.g. the agent was opened but never sent a message).
+fn resume_or_fresh(resume: &str, fresh: &str, cwd: &Path) -> String {
+    if fresh.trim().is_empty() || resume.trim() == fresh.trim() {
+        return resume.to_string();
+    }
+    // Claude Code keeps conversations in ~/.claude/projects/<cwd, non-alphanumerics as '-'>.
+    if fresh.split_whitespace().next() == Some("claude") {
+        let key: String = cwd.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+        let has_conversation = dirs::home_dir()
+            .map(|h| h.join(".claude").join("projects").join(key))
+            .and_then(|d| std::fs::read_dir(d).ok())
+            .is_some_and(|mut it| it.any(|e| e.is_ok_and(|e| e.path().extension().is_some_and(|x| x == "jsonl"))));
+        if !has_conversation {
+            return fresh.to_string();
+        }
+    }
+    if cfg!(windows) {
+        format!("{resume}; if (-not $?) {{ {fresh} }}")
+    } else {
+        format!("{resume} || {fresh}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resume_or_fresh;
+    use std::path::Path;
+
+    #[test]
+    fn resume_falls_back_to_fresh() {
+        let cwd = Path::new("/nonexistent/jetboost-test/head");
+        // no saved Claude conversation for this folder: start fresh
+        assert_eq!(resume_or_fresh("claude --continue", "claude", cwd), "claude");
+        // other agents: try to resume, start fresh if that fails
+        let codex = resume_or_fresh("codex resume --last", "codex", cwd);
+        assert!(codex.starts_with("codex resume --last") && codex.ends_with("codex }") || codex == "codex resume --last || codex");
+    }
 }
