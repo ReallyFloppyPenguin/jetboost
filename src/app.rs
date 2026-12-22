@@ -211,6 +211,10 @@ impl App {
         // last session's agents come back paused; they reopen when their worktree is opened
         let session = Session::load();
         for a in session.agents {
+            // sessions from before 0.1.5 also saved plain shells; those don't come back as agents
+            if !a.preset.as_deref().and_then(|n| app.cfg.agent(n)).is_some_and(|p| !p.command.trim().is_empty()) {
+                continue;
+            }
             let id = app.new_id();
             if a.pinned {
                 app.pinned.push(id);
@@ -420,7 +424,7 @@ impl App {
         let mut agents: Vec<SavedAgent> = self
             .terms
             .iter()
-            .filter(|t| t.kind != Kind::Head && !t.is_exited())
+            .filter(|t| t.kind == Kind::Agent && !t.is_exited()) // shells aren't agents: they aren't brought back
             .map(|t| SavedAgent { wt: t.wt.clone(), preset: t.preset.clone(), title: t.title.clone(), pinned: self.pinned.contains(&t.id) })
             .collect();
         agents.extend(self.paused.iter().map(|p| SavedAgent {
@@ -943,7 +947,7 @@ impl App {
         let answer: Option<String> = match req.cmd.as_str() {
             "status" => {
                 let mut out = String::from("id\tstate\tidle\tproject\tbranch\tagent\n");
-                for t in self.terms.iter().filter(|t| t.kind != Kind::Head) {
+                for t in self.terms.iter().filter(|t| t.kind == Kind::Agent) {
                     let (p, b) = self.label_for(&t.wt);
                     out += &format!("{}\t{}\t{}\t{p}\t{b}\t{}\n", t.id, self.state_word(t), fmt_idle(t.idle_ms()), t.title);
                 }

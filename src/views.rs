@@ -1153,16 +1153,25 @@ fn project_menu(ui: &mut egui::Ui, repo: &Path, idx: usize, count: usize, action
 fn remove_repo_dialog(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
     let Some(repo) = app.remove_repo.clone() else { return };
     let name = repo.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    let agents = app.project_term_ids(&repo).len();
+    let ids = app.project_term_ids(&repo);
+    let shells = app.terms.iter().filter(|t| t.kind == Kind::Shell && ids.contains(&t.id)).count();
+    let agents = ids.len() - shells;
     let mut open = true;
     egui::Window::new("Remove project").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
         ui.set_max_width(360.0);
         ui.label(RichText::new(format!("Remove {name} from Jetboost?")).strong().color(FG));
         ui.add_space(2.0);
         ui.add(egui::Label::new(RichText::new(format!("Nothing is deleted: the folder at {} and its worktrees stay on disk, and you can add it again later.", pretty_path(&repo))).color(MUTED)).wrap());
-        if agents > 0 {
+        let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
+        let closing = match (agents, shells) {
+            (0, 0) => String::new(),
+            (a, 0) => format!("{} in this project will be closed.", plural(a, "agent")),
+            (0, s) => format!("{} in this project will be closed.", plural(s, "shell")),
+            (a, s) => format!("{} and {} in this project will be closed.", plural(a, "agent"), plural(s, "shell")),
+        };
+        if !closing.is_empty() {
             ui.add_space(4.0);
-            ui.label(RichText::new(format!("{agents} agent{} in this project will be closed.", if agents == 1 { "" } else { "s" })).color(FG));
+            ui.label(RichText::new(closing).color(FG));
         }
         ui.add_space(10.0);
         ui.horizontal(|ui| {
