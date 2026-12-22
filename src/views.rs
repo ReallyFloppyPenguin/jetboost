@@ -111,6 +111,7 @@ pub fn draw(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
 
     new_wt_dialog(app, ctx);
     remove_wt_dialog(app, ctx);
+    remove_repo_dialog(app, ctx, actions);
     if app.update_offer.is_some() {
         update_prompt(app, ctx, actions);
     } else {
@@ -207,31 +208,30 @@ fn sidebar(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                     actions.push(Action::ToggleCollapse(repo.path.clone()));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // "⋯" project menu
+                    let (rect, more) = ui.allocate_exact_size(egui::vec2(20.0, 18.0), egui::Sense::click());
+                    let more = more.on_hover_text("Project options");
+                    if more.hovered() {
+                        ui.painter().rect_filled(rect, 4.0, ui.visuals().widgets.hovered.weak_bg_fill);
+                    }
+                    for dx in [-4.0, 0.0, 4.0] {
+                        ui.painter().circle_filled(rect.center() + egui::vec2(dx, 0.0), 1.3, if more.hovered() { FG } else { MUTED });
+                    }
+                    let popup = ui.make_persistent_id(("project-menu", &repo.path));
+                    if more.clicked() {
+                        ui.memory_mut(|m| m.toggle_popup(popup));
+                    }
+                    egui::popup::popup_below_widget(ui, popup, &more, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                        ui.set_min_width(170.0);
+                        project_menu(ui, &repo.path, actions);
+                    });
                     if ui.small_button("+").on_hover_text("New worktree (Ctrl/Cmd+Shift+N)").clicked() {
                         actions.push(Action::NewWtDialog(repo.path.clone()));
                     }
                 });
                 r
             });
-            header.inner.on_hover_text(pretty_path(&repo.path)).context_menu(|ui| {
-                if ui.button("New worktree…").clicked() {
-                    actions.push(Action::NewWtDialog(repo.path.clone()));
-                    ui.close_menu();
-                }
-                if ui.button("Refresh").clicked() {
-                    actions.push(Action::Refresh(repo.path.clone()));
-                    ui.close_menu();
-                }
-                if ui.button("Open folder").clicked() {
-                    actions.push(Action::OpenFolder(repo.path.clone()));
-                    ui.close_menu();
-                }
-                ui.separator();
-                if ui.button("Remove from Jetboost").clicked() {
-                    actions.push(Action::RemoveRepo(repo.path.clone()));
-                    ui.close_menu();
-                }
-            });
+            header.inner.on_hover_text(pretty_path(&repo.path)).context_menu(|ui| project_menu(ui, &repo.path, actions));
             if collapsed {
                 continue;
             }
@@ -1076,6 +1076,49 @@ fn new_wt_dialog(app: &mut App, ctx: &egui::Context) {
         );
     } else if !open {
         app.new_wt = None;
+    }
+}
+
+fn project_menu(ui: &mut egui::Ui, repo: &Path, actions: &mut Vec<Action>) {
+    let mut item = |ui: &mut egui::Ui, label: &str, action: Action| {
+        if ui.button(label).clicked() {
+            actions.push(action);
+            ui.close_menu();
+        }
+    };
+    item(ui, "New worktree…", Action::NewWtDialog(repo.to_path_buf()));
+    item(ui, "Open folder", Action::OpenFolder(repo.to_path_buf()));
+    item(ui, "Refresh", Action::Refresh(repo.to_path_buf()));
+    ui.separator();
+    item(ui, "Remove project…", Action::RemoveRepoDialog(repo.to_path_buf()));
+}
+
+fn remove_repo_dialog(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
+    let Some(repo) = app.remove_repo.clone() else { return };
+    let name = repo.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let agents = app.project_term_ids(&repo).len();
+    let mut open = true;
+    egui::Window::new("Remove project").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        ui.set_max_width(360.0);
+        ui.label(RichText::new(format!("Remove {name} from Jetboost?")).strong().color(FG));
+        ui.add_space(2.0);
+        ui.add(egui::Label::new(RichText::new(format!("Nothing is deleted: the folder at {} and its worktrees stay on disk, and you can add it again later.", pretty_path(&repo))).color(MUTED)).wrap());
+        if agents > 0 {
+            ui.add_space(4.0);
+            ui.label(RichText::new(format!("{agents} agent{} in this project will be closed.", if agents == 1 { "" } else { "s" })).color(FG));
+        }
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if ui.add(primary("Remove")).clicked() {
+                actions.push(Action::RemoveRepo(repo.clone()));
+            }
+            if ui.button("Cancel").clicked() {
+                app.remove_repo = None;
+            }
+        });
+    });
+    if !open {
+        app.remove_repo = None;
     }
 }
 

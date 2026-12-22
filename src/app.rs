@@ -71,6 +71,7 @@ pub enum Action {
     TogglePin(u64),
     NewWtDialog(PathBuf),
     RemoveWtDialog(PathBuf, Worktree),
+    RemoveRepoDialog(PathBuf),
     RemoveRepo(PathBuf),
     Refresh(PathBuf),
     OpenEditor(PathBuf),
@@ -113,6 +114,8 @@ pub struct App {
 
     pub new_wt: Option<NewWt>,
     pub remove_wt: Option<RemoveWt>,
+    /// Project waiting for "Remove from Jetboost?" confirmation.
+    pub remove_repo: Option<PathBuf>,
     pub toast: Option<(String, u64, bool)>,
     title: String,
     pub window_focused: bool,
@@ -175,6 +178,7 @@ impl App {
             diff: None,
             new_wt: None,
             remove_wt: None,
+            remove_repo: None,
             toast: None,
             title: String::new(),
             window_focused: true,
@@ -328,6 +332,18 @@ impl App {
                 None
             }
         }
+    }
+
+    /// Every terminal, running or paused, in any of a project's worktrees.
+    pub fn project_term_ids(&self, repo: &Path) -> Vec<u64> {
+        let mut wts: Vec<PathBuf> = self.worktrees.get(repo).map(|v| v.iter().map(|w| w.path.clone()).collect()).unwrap_or_default();
+        wts.push(repo.to_path_buf());
+        self.terms
+            .iter()
+            .filter(|t| t.kind != Kind::Head && wts.contains(&t.wt))
+            .map(|t| t.id)
+            .chain(self.paused.iter().filter(|p| wts.contains(&p.wt)).map(|p| p.id))
+            .collect()
     }
 
     pub fn close_term(&mut self, id: u64) {
@@ -778,13 +794,22 @@ impl App {
                 Action::RemoveWtDialog(repo, wt) => {
                     self.remove_wt = Some(RemoveWt { repo, path: wt.path, branch: wt.branch, force: false, delete_branch: false })
                 }
+                Action::RemoveRepoDialog(repo) => self.remove_repo = Some(repo),
                 Action::RemoveRepo(repo) => {
+                    self.remove_repo = None;
+                    // close (and forget) the project's agents, running or paused
+                    let ids: Vec<u64> = self.project_term_ids(&repo);
+                    for id in ids {
+                        self.close_term(id);
+                    }
+                    self.collapsed.remove(&repo);
                     self.cfg.repos.retain(|r| r.path != repo);
                     self.worktrees.remove(&repo);
                     if self.selected.as_ref().is_some_and(|(r, _)| *r == repo) {
                         self.selected = None;
                     }
                     self.cfg.save();
+                    self.save_session();
                 }
                 Action::Refresh(repo) => git::list_worktrees(repo, self.tx.clone(), ctx.clone()),
                 Action::OpenEditor(p) => views::open_with(&self.cfg.editor, &p),
