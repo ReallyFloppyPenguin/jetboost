@@ -484,7 +484,8 @@ impl App {
     }
 
     pub fn wt_dot(&self, wt: &Path) -> views::Dot {
-        let ts: Vec<&Terminal> = self.terms.iter().filter(|t| t.wt == wt).collect();
+        // plain shells aren't agents: they don't colour the worktree's dot
+        let ts: Vec<&Terminal> = self.terms.iter().filter(|t| t.wt == wt && t.kind != Kind::Shell).collect();
         if ts.iter().any(|t| t.status() == Status::Working) {
             views::Dot::Working
         } else if ts.iter().any(|t| t.attention.is_some()) {
@@ -1138,8 +1139,9 @@ impl eframe::App for App {
             update::check(false, self.tx.clone(), ctx.clone());
         }
 
-        let working = self.terms.iter().filter(|t| t.status() == Status::Working).count();
-        let waiting = self.terms.iter().filter(|t| t.attention.is_some()).count();
+        let agents = || self.terms.iter().filter(|t| t.kind != Kind::Shell);
+        let working = agents().filter(|t| t.status() == Status::Working).count();
+        let waiting = agents().filter(|t| t.attention.is_some()).count();
         let title = match (working, waiting) {
             (0, 0) => "Jetboost".to_string(),
             (w, 0) => format!("Jetboost — {w} working"),

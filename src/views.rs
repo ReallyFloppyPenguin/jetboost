@@ -302,7 +302,8 @@ fn sidebar(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
 
 fn worktree_row(app: &App, ui: &mut egui::Ui, repo: &Path, wt: &Worktree, actions: &mut Vec<Action>) {
     let selected = app.view == View::Worktree && app.selected.as_ref().is_some_and(|(_, w)| *w == wt.path);
-    let live = app.terms.iter().filter(|t| t.wt == wt.path).count();
+    // the badge counts agents; plain shells don't count
+    let live = app.terms.iter().filter(|t| t.wt == wt.path && t.kind == Kind::Agent).count();
     let paused = app.paused.iter().filter(|p| p.wt == wt.path).count();
     let mut dot = app.wt_dot(&wt.path);
     if dot == Dot::Off && paused > 0 {
