@@ -522,6 +522,10 @@ impl Terminal {
                 if cell.inverse() {
                     std::mem::swap(&mut fg, &mut bg);
                 }
+                if cell.dim() {
+                    // faint text (SGR 2): ghost suggestions, hints. Blend halfway into the background.
+                    fg = dim(fg, bg);
+                }
                 if in_sel(r, c) {
                     bg = SELECTION_BG;
                 }
@@ -744,6 +748,11 @@ fn color(c: vt100::Color, fg: bool) -> Color32 {
         vt100::Color::Idx(i) => idx_color(i),
         vt100::Color::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
     }
+}
+
+fn dim(fg: Color32, bg: Color32) -> Color32 {
+    let mix = |a: u8, b: u8| ((a as u16 + b as u16) / 2) as u8;
+    Color32::from_rgb(mix(fg.r(), bg.r()), mix(fg.g(), bg.g()), mix(fg.b(), bg.b()))
 }
 
 fn brighten(c: vt100::Color, current: Color32) -> Color32 {
