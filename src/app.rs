@@ -36,6 +36,21 @@ pub struct NewWt {
     pub base: String,
     pub agent: Option<String>,
     pub prompt: String,
+    pub branches: git::Branches,
+}
+
+impl NewWt {
+    pub fn new(repo: PathBuf, agent: Option<String>) -> Self {
+        let branches = git::branches(&repo);
+        Self { repo, branch: String::new(), base: String::new(), agent, prompt: String::new(), branches }
+    }
+
+    /// Switch the dialog to another project, keeping the agent and task.
+    pub fn set_repo(&mut self, repo: PathBuf) {
+        self.branches = git::branches(&repo);
+        self.repo = repo;
+        self.base.clear();
+    }
 }
 
 pub struct RemoveWt {
@@ -69,6 +84,7 @@ pub enum Action {
     RestartHead,
     Star(bool),
     Update(UpdateChoice),
+    Pick(PickTarget),
 }
 
 pub struct App {
@@ -112,6 +128,8 @@ pub struct App {
     pub repo_filter: String,
     pub cloning: HashSet<String>,
     pub ask_star: bool,
+    /// A folder dialog is open.
+    pub picking: bool,
     /// A newer release we're offering, and whether it's being installed.
     pub update_offer: Option<update::Release>,
     pub updating: bool,
@@ -169,6 +187,7 @@ impl App {
             repo_filter: String::new(),
             cloning: HashSet::new(),
             ask_star: false,
+            picking: false,
             update_offer: None,
             updating: false,
             last_update_check: None,
@@ -483,6 +502,7 @@ impl App {
     // ---- per-frame work --------------------------------------------------------------------
 
     fn handle_msgs(&mut self, ctx: &egui::Context) {
+        let mut actions_after = Vec::new();
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 GitMsg::Worktrees { repo, result } => match result {
@@ -552,6 +572,24 @@ impl App {
                     }
                 }
                 GitMsg::AskStar => self.ask_star = !self.cfg.star_asked,
+                GitMsg::Picked { target, result } => {
+                    self.picking = false;
+                    match result {
+                        Ok(Some(path)) => match target {
+                            PickTarget::Project => actions_after.push(Action::AddFolder(path.to_string_lossy().to_string())),
+                            PickTarget::ProjectsDir => {
+                                self.cfg.projects_dir = path;
+                                self.cfg.save();
+                            }
+                            PickTarget::WorktreesDir => {
+                                self.cfg.workspace_dir = path;
+                                self.cfg.save();
+                            }
+                        },
+                        Ok(None) => {}
+                        Err(e) => self.toast(e, true),
+                    }
+                }
                 GitMsg::Update { result, manual } => match result {
                     Ok(Some(rel)) if manual || rel.version() != self.cfg.skipped_version => self.update_offer = Some(rel),
                     Ok(_) if manual => self.toast(format!("Jetboost {} is the latest version", update::current()), false),
@@ -578,6 +616,9 @@ impl App {
                     self.toast(e, true)
                 }
             }
+        }
+        if !actions_after.is_empty() {
+            self.apply(ctx, actions_after);
         }
     }
 
@@ -732,7 +773,7 @@ impl App {
                 }
                 Action::NewWtDialog(repo) => {
                     let agent = self.cfg.agents.first().map(|a| a.name.clone());
-                    self.new_wt = Some(NewWt { repo, branch: String::new(), base: String::new(), agent, prompt: String::new() })
+                    self.new_wt = Some(NewWt::new(repo, agent))
                 }
                 Action::RemoveWtDialog(repo, wt) => {
                     self.remove_wt = Some(RemoveWt { repo, path: wt.path, branch: wt.branch, force: false, delete_branch: false })
@@ -789,6 +830,27 @@ impl App {
                         self.close_term(id);
                     }
                     self.ensure_head(ctx);
+                }
+                Action::Pick(target) => {
+                    if !self.picking {
+                        self.picking = true;
+                        let start = match target {
+                            PickTarget::Project => dirs::home_dir(),
+                            PickTarget::ProjectsDir => Some(self.cfg.projects_dir.clone()),
+                            PickTarget::WorktreesDir => Some(self.cfg.workspace_dir.clone()),
+                        };
+                        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+                        std::thread::spawn(move || {
+                            let title = match target {
+                                PickTarget::Project => "Choose a project folder",
+                                PickTarget::ProjectsDir => "Choose the projects folder",
+                                PickTarget::WorktreesDir => "Choose the worktrees folder",
+                            };
+                            let result = crate::pick::folder(title, start.as_deref());
+                            let _ = tx.send(GitMsg::Picked { target, result });
+                            ctx.request_repaint();
+                        });
+                    }
                 }
                 Action::Update(choice) => match choice {
                     UpdateChoice::Install => {
@@ -1179,4 +1241,12 @@ pub enum UpdateChoice {
     Later,
     Skip,
     Check,
+}
+
+/// What a folder dialog is choosing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PickTarget {
+    Project,
+    ProjectsDir,
+    WorktreesDir,
 }

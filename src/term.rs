@@ -121,7 +121,7 @@ impl Terminal {
         let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
         let writer: Writer = Arc::new(Mutex::new(pair.master.take_writer().map_err(|e| e.to_string())?));
 
-        let parser = Arc::new(Mutex::new(vt100::Parser::new(size.rows, size.cols, spec.scrollback)));
+        let parser = Arc::new(Mutex::new(vt100::Parser::new(nz(size.rows), nz(size.cols), spec.scrollback)));
         let last_output = Arc::new(AtomicU64::new(now_ms()));
         let eof = Arc::new(AtomicBool::new(false));
         let notice: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -314,7 +314,7 @@ impl Terminal {
             return;
         }
         self.size = (rows, cols);
-        self.parser.lock().unwrap().set_size(rows, cols);
+        self.parser.lock().unwrap().set_size(nz(rows), nz(cols));
         let _ = self.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
         self.sel = None;
     }
@@ -379,7 +379,8 @@ impl Terminal {
         if resp.hovered() {
             let scroll = ui.input(|i| i.raw_scroll_delta.y);
             if scroll != 0.0 {
-                self.scroll(scroll, ch);
+                let at = ui.input(|i| i.pointer.hover_pos()).map(cell_at).unwrap_or((0, 0));
+                self.scroll(scroll, ch, at);
             }
         }
         if focused {
@@ -390,10 +391,29 @@ impl Terminal {
         resp
     }
 
-    fn scroll(&mut self, delta: f32, ch: f32) {
+    /// Mouse wheel: to the app if it asked for mouse events, as arrow keys for other full-screen
+    /// apps, otherwise through Jetboost's scrollback.
+    fn scroll(&mut self, delta: f32, ch: f32, (row, col): (u16, u16)) {
         let lines = ((delta.abs() / ch).ceil() as usize).max(1);
-        let alt = self.parser.lock().unwrap().screen().alternate_screen();
-        if alt {
+        let (alt, mode, enc) = {
+            let p = self.parser.lock().unwrap();
+            let sc = p.screen();
+            (sc.alternate_screen(), sc.mouse_protocol_mode(), sc.mouse_protocol_encoding())
+        };
+        if mode != vt100::MouseProtocolMode::None {
+            let button: u16 = if delta > 0.0 { 64 } else { 65 };
+            let (x, y) = (col + 1, row + 1);
+            let event = match enc {
+                vt100::MouseProtocolEncoding::Sgr => format!("\x1b[<{button};{x};{y}M").into_bytes(),
+                _ => {
+                    // legacy encoding: each value + 32 in one byte (coordinates cap at 223)
+                    let b = |v: u16| (v.min(223) + 32) as u8;
+                    vec![0x1b, b'[', b'M', b(button), b(x), b(y)]
+                }
+            };
+            // terminals send one event per wheel notch (~4 lines here)
+            self.write(&event.repeat(lines.div_ceil(4).min(5)));
+        } else if alt {
             // full-screen apps: translate wheel to arrow keys
             let key: &[u8] = if delta > 0.0 { b"\x1b[A" } else { b"\x1b[B" };
             let bytes = key.repeat(lines.min(5));
@@ -401,8 +421,8 @@ impl Terminal {
         } else {
             let mut p = self.parser.lock().unwrap();
             let cur = p.screen().scrollback();
-            let next = if delta > 0.0 { cur + lines * 3 } else { cur.saturating_sub(lines * 3) };
-            p.set_scrollback(next);
+            let next = if delta > 0.0 { cur + lines } else { cur.saturating_sub(lines) };
+            p.screen_mut().set_scrollback(next);
         }
     }
 
@@ -455,7 +475,7 @@ impl Terminal {
         }
         if !out.is_empty() {
             self.sel = None;
-            self.parser.lock().unwrap().set_scrollback(0);
+            self.parser.lock().unwrap().screen_mut().set_scrollback(0);
             self.write(&out);
         }
     }
@@ -468,6 +488,7 @@ impl Terminal {
         let p = self.parser.lock().unwrap();
         let screen = p.screen();
         let (rows, cols) = screen.size();
+        let (rows, cols) = (rows.get(), cols.get());
         let sel = self.sel.map(|((r1, c1), (r2, c2))| {
             if (r1, c1) <= (r2, c2) { ((r1, c1), (r2, c2)) } else { ((r2, c2), (r1, c1)) }
         });
@@ -731,4 +752,8 @@ fn brighten(c: vt100::Color, current: Color32) -> Color32 {
         vt100::Color::Default => Color32::WHITE,
         _ => current,
     }
+}
+
+fn nz(n: u16) -> std::num::NonZeroU16 {
+    std::num::NonZeroU16::new(n.max(1)).unwrap_or(std::num::NonZeroU16::MIN)
 }

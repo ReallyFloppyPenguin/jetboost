@@ -1,6 +1,6 @@
 //! Everything drawn on screen. State changes go through `Action`s applied after drawing.
 
-use crate::app::{Action, App, UpdateChoice, View};
+use crate::app::{Action, App, PickTarget, UpdateChoice, View};
 use crate::config::{AgentPreset, Config};
 use crate::git::{self, Worktree};
 use crate::head;
@@ -667,7 +667,17 @@ fn add_project_view(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>)
 
         section(ui, "Open a folder", "Any git repository on this computer.");
         ui.horizontal(|ui| {
-            let r = ui.add(egui::TextEdit::singleline(&mut app.add_path).hint_text("~/code/my-project").desired_width(440.0));
+            if app.picking {
+                ui.spinner();
+                ui.label(RichText::new("Choose a folder in the dialog…").color(MUTED));
+            } else if ui.add(primary("Choose folder…")).clicked() {
+                actions.push(Action::Pick(PickTarget::Project));
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("or type a path").small().color(IDLE));
+            let r = ui.add(egui::TextEdit::singleline(&mut app.add_path).hint_text("~/code/my-project").desired_width(360.0));
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             if (ui.add_enabled(!app.add_path.trim().is_empty(), egui::Button::new("Open")).clicked() || enter) && !app.add_path.trim().is_empty() {
                 actions.push(Action::AddFolder(app.add_path.clone()));
@@ -759,6 +769,7 @@ fn add_project_view(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>)
 fn settings_view(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     let before = serde_json::to_string(&app.cfg).unwrap_or_default();
     let harnesses = app.harnesses.clone().unwrap_or_default();
+    let picking = app.picking;
     let s = &mut app.cfg;
     page(ui, "settings", |ui| {
         ui.label(RichText::new("Settings").size(22.0).strong().color(FG));
@@ -778,10 +789,14 @@ fn settings_view(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
             });
             ui.add_space(6.0);
         };
-        let path_field = |ui: &mut egui::Ui, p: &mut PathBuf| {
+        let pick = std::cell::Cell::new(None);
+        let path_field = |ui: &mut egui::Ui, p: &mut PathBuf, target: PickTarget| {
             let mut t = pretty_path(p);
             if ui.add(egui::TextEdit::singleline(&mut t).desired_width(360.0)).changed() {
                 *p = expand_tilde(&t);
+            }
+            if ui.add_enabled(!picking, egui::Button::new("Choose…").small()).clicked() {
+                pick.set(Some(target));
             }
             if ui.small_button("Open").clicked() {
                 let _ = std::fs::create_dir_all(&*p);
@@ -790,8 +805,12 @@ fn settings_view(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         };
 
         section(ui, "Folders", "");
-        row(ui, "Projects folder", "Where new and cloned projects are created.", &mut |ui| path_field(ui, &mut s.projects_dir));
-        row(ui, "Worktrees folder", "New worktrees go in <folder>/<project>/<branch>.", &mut |ui| path_field(ui, &mut s.workspace_dir));
+        row(ui, "Projects folder", "Where new and cloned projects are created.", &mut |ui| path_field(ui, &mut s.projects_dir, PickTarget::ProjectsDir));
+        row(ui, "Worktrees folder", "New worktrees go in <folder>/<project>/<branch>.", &mut |ui| path_field(ui, &mut s.workspace_dir, PickTarget::WorktreesDir));
+
+        if let Some(t) = pick.take() {
+            actions.push(Action::Pick(t));
+        }
 
         section(ui, "Agents", "");
         row(ui, "Notifications", "", &mut |ui| {
@@ -942,6 +961,7 @@ fn changes_panel(app: &App, ui: &mut egui::Ui, wt: &Path, actions: &mut Vec<Acti
 // ---- dialogs ----------------------------------------------------------------------------------
 
 fn new_wt_dialog(app: &mut App, ctx: &egui::Context) {
+    let repos: Vec<PathBuf> = app.cfg.repos.iter().map(|r| r.path.clone()).collect();
     let Some(d) = &mut app.new_wt else { return };
     let mut open = true;
     let mut create = false;
@@ -949,14 +969,82 @@ fn new_wt_dialog(app: &mut App, ctx: &egui::Context) {
     let dest = app.cfg.workspace_dir.join(&repo_name).join(git::sanitize_branch(&d.branch));
     egui::Window::new(format!("New worktree · {repo_name}")).open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
         egui::Grid::new("nwt").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
-            ui.label("Branch");
-            let r = ui.add(egui::TextEdit::singleline(&mut d.branch).hint_text("feature/login-page").desired_width(360.0));
-            if d.branch.is_empty() && !r.has_focus() {
-                r.request_focus();
+            ui.label("Project");
+            let mut switch_to = None;
+            egui::ComboBox::from_id_salt("nwt-project").width(360.0).selected_text(repo_name.as_str()).show_ui(ui, |ui| {
+                for r in &repos {
+                    let name = r.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                    if ui.selectable_label(*r == d.repo, name).clicked() && *r != d.repo {
+                        switch_to = Some(r.clone());
+                    }
+                }
+            });
+            if let Some(r) = switch_to {
+                d.set_repo(r);
             }
             ui.end_row();
-            ui.label("Base");
-            ui.add(egui::TextEdit::singleline(&mut d.base).hint_text("HEAD").desired_width(360.0));
+
+            ui.label("Branch");
+            ui.horizontal(|ui| {
+                let r = ui.add(egui::TextEdit::singleline(&mut d.branch).hint_text("new or existing branch").desired_width(266.0));
+                if d.branch.is_empty() && !r.has_focus() && !ui.ctx().memory(|m| m.any_popup_open()) {
+                    r.request_focus();
+                }
+                let free: Vec<&String> = d.branches.local.iter().filter(|b| !d.branches.in_use.contains(b)).collect();
+                let remote: Vec<&String> = d
+                    .branches
+                    .remote
+                    .iter()
+                    .filter(|b| b.split_once('/').is_some_and(|(_, n)| !d.branches.local.iter().any(|l| l == n)))
+                    .collect();
+                let mut chosen: Option<(String, String)> = None;
+                egui::ComboBox::from_id_salt("nwt-existing").width(86.0).selected_text("Existing").show_ui(ui, |ui| {
+                    ui.set_min_width(260.0);
+                    if free.is_empty() && remote.is_empty() {
+                        ui.label(RichText::new("No branches without a worktree").color(MUTED));
+                    }
+                    for b in &free {
+                        if ui.selectable_label(false, b.as_str()).clicked() {
+                            chosen = Some(((*b).clone(), String::new()));
+                        }
+                    }
+                    if !remote.is_empty() {
+                        ui.separator();
+                        for b in &remote {
+                            if ui.selectable_label(false, b.as_str()).clicked() {
+                                let name = b.split_once('/').map(|(_, n)| n.to_string()).unwrap_or_default();
+                                chosen = Some((name, (*b).clone()));
+                            }
+                        }
+                    }
+                });
+                if let Some((branch, base)) = chosen {
+                    d.branch = branch;
+                    d.base = base;
+                }
+            });
+            ui.end_row();
+
+            let existing = d.branches.local.iter().any(|b| b == d.branch.trim());
+            ui.label("Start from");
+            if existing {
+                ui.label(RichText::new("the existing branch").color(MUTED));
+            } else {
+                let current = if d.branches.head.is_empty() || d.branches.head == "HEAD" { "HEAD".to_string() } else { d.branches.head.clone() };
+                let shown = if d.base.is_empty() { format!("{current} (current)") } else { d.base.clone() };
+                egui::ComboBox::from_id_salt("nwt-base").width(360.0).selected_text(shown).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut d.base, String::new(), format!("{current} (current)"));
+                    for b in d.branches.local.iter().filter(|b| **b != current) {
+                        ui.selectable_value(&mut d.base, b.clone(), b.as_str());
+                    }
+                    if !d.branches.remote.is_empty() {
+                        ui.separator();
+                        for b in &d.branches.remote {
+                            ui.selectable_value(&mut d.base, b.clone(), b.as_str());
+                        }
+                    }
+                });
+            }
             ui.end_row();
             ui.label("Agent");
             let name = d.agent.clone().unwrap_or_else(|| "None".into());

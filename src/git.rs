@@ -33,6 +33,7 @@ pub enum GitMsg {
     Harnesses(Vec<String>),
     PauseCheck { id: u64, busy: bool },
     AskStar,
+    Picked { target: crate::app::PickTarget, result: Result<Option<PathBuf>, String> },
     /// Ok(Some) = a newer release; manual = the user pressed "Check for updates"
     Update { result: Result<Option<crate::update::Release>, String>, manual: bool },
     Updated(Result<crate::update::Outcome, String>),
@@ -261,4 +262,31 @@ pub fn remove_worktree(
         let _ = tx.send(msg);
         ctx.request_repaint();
     });
+}
+
+/// A repository's branches, for the new-worktree pickers.
+#[derive(Default, Clone)]
+pub struct Branches {
+    pub local: Vec<String>,
+    /// e.g. origin/main (without origin/HEAD)
+    pub remote: Vec<String>,
+    /// local branches already checked out in some worktree (git refuses to check them out twice)
+    pub in_use: Vec<String>,
+    /// the branch the main checkout is on
+    pub head: String,
+}
+
+pub fn branches(repo: &Path) -> Branches {
+    let refs = |pattern: &str| -> Vec<String> {
+        git(repo, &["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", pattern])
+            .map(|o| o.lines().map(str::trim).filter(|b| !b.is_empty()).map(str::to_string).collect())
+            .unwrap_or_default()
+    };
+    let local = refs("refs/heads");
+    let remote = refs("refs/remotes").into_iter().filter(|b| b.contains('/') && !b.ends_with("/HEAD")).collect();
+    let in_use = git(repo, &["worktree", "list", "--porcelain"])
+        .map(|o| o.lines().filter_map(|l| l.strip_prefix("branch refs/heads/")).map(str::to_string).collect())
+        .unwrap_or_default();
+    let head = git(repo, &["rev-parse", "--abbrev-ref", "HEAD"]).map(|s| s.trim().to_string()).unwrap_or_default();
+    Branches { local, remote, in_use, head }
 }

@@ -7,6 +7,7 @@ mod git;
 mod github;
 mod head;
 mod notify;
+mod pick;
 mod procs;
 mod session;
 mod term;
@@ -38,13 +39,18 @@ fn main() -> eframe::Result<()> {
         _ => {}
     }
 
+    let mut viewport = egui::ViewportBuilder::default().with_title("Jetboost");
+    // Desktops match a window to jetboost.desktop (and its icon) by app id on Wayland and by
+    // WM_CLASS on X11. On X11, egui would set WM_CLASS to ("", "jetboost"), which taskbars such
+    // as Cinnamon's don't match, so there we let winit use the binary name for both fields.
+    if !cfg!(target_os = "linux") || std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        viewport = viewport.with_app_id("jetboost");
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Jetboost")
-            .with_app_id("jetboost")
+        viewport: viewport
             .with_inner_size([1360.0, 860.0])
             .with_min_inner_size([720.0, 420.0])
-            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../packaging/icon-256.png")).unwrap_or_default()),
+            .with_icon(app_icon()),
         vsync: true,
         ..Default::default()
     };
@@ -61,5 +67,18 @@ fn attach_console() {
     }
     unsafe {
         AttachConsole(u32::MAX);
+    }
+}
+
+pub fn app_icon() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../packaging/icon-256.png")).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod icon_test {
+    #[test]
+    fn icon_decodes() {
+        let i = eframe::icon_data::from_png_bytes(include_bytes!("../packaging/icon-256.png")).expect("decode");
+        assert_eq!((i.width, i.height), (256, 256));
     }
 }
