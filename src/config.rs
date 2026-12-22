@@ -38,6 +38,8 @@ pub struct Config {
     pub head_harness: String,
     /// Whether we've already asked about starring Jetboost on GitHub.
     pub star_asked: bool,
+    /// Whether the first-run tour has been shown (finished or skipped).
+    pub tour_done: bool,
     /// Look for a newer Jetboost on GitHub Releases and offer to install it.
     pub check_updates: bool,
     /// A version the user chose to skip.
@@ -77,6 +79,7 @@ impl Default for Config {
             pause_after_min: 15,
             head_harness: "auto".into(),
             star_asked: false,
+            tour_done: false,
             check_updates: true,
             skipped_version: String::new(),
             editor: "code".into(),

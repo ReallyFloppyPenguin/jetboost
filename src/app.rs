@@ -73,6 +73,10 @@ pub enum Action {
     RemoveWtDialog(PathBuf, Worktree),
     RemoveRepoDialog(PathBuf),
     RemoveRepo(PathBuf),
+    /// Move a project to this position in the list (counted before it is taken out).
+    MoveRepo(PathBuf, usize),
+    /// Go to a tour step, or end the tour with None.
+    Tour(Option<usize>),
     Refresh(PathBuf),
     OpenEditor(PathBuf),
     OpenFolder(PathBuf),
@@ -131,6 +135,8 @@ pub struct App {
     pub repo_filter: String,
     pub cloning: HashSet<String>,
     pub ask_star: bool,
+    /// The current step of the guided tour, while it is showing.
+    pub tour: Option<usize>,
     /// A folder dialog is open.
     pub picking: bool,
     /// A newer release we're offering, and whether it's being installed.
@@ -191,6 +197,7 @@ impl App {
             repo_filter: String::new(),
             cloning: HashSet::new(),
             ask_star: false,
+            tour: None,
             picking: false,
             update_offer: None,
             updating: false,
@@ -227,6 +234,9 @@ impl App {
             app.select(&ctx, repo, wt);
         } else if app.cfg.repos.is_empty() {
             app.view = View::AddProject;
+        }
+        if !app.cfg.tour_done {
+            app.tour = Some(0); // first run: show the tour once
         }
 
         app.refresh_all(&ctx);
@@ -896,6 +906,21 @@ impl App {
                         update::check(true, self.tx.clone(), ctx.clone());
                     }
                 },
+                Action::MoveRepo(repo, to) => {
+                    if let Some(from) = self.cfg.repos.iter().position(|r| r.path == repo) {
+                        let item = self.cfg.repos.remove(from);
+                        let to = if to > from { to - 1 } else { to };
+                        self.cfg.repos.insert(to.min(self.cfg.repos.len()), item);
+                        self.cfg.save();
+                    }
+                }
+                Action::Tour(step) => {
+                    self.tour = step;
+                    if step.is_none() && !self.cfg.tour_done {
+                        self.cfg.tour_done = true;
+                        self.cfg.save();
+                    }
+                }
                 Action::Star(yes) => {
                     self.ask_star = false;
                     self.cfg.star_asked = true;

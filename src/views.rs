@@ -79,6 +79,14 @@ fn page(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui)) {
 }
 
 pub fn draw(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
+    if app.tour.is_some() {
+        // the tour owns the keyboard: a focused terminal would otherwise get Enter/Esc too
+        ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
+    }
     egui::SidePanel::left("sidebar").resizable(true).default_width(260.0).width_range(200.0..=480.0).show(ctx, |ui| {
         sidebar(app, ui, actions);
     });
@@ -112,7 +120,9 @@ pub fn draw(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
     new_wt_dialog(app, ctx);
     remove_wt_dialog(app, ctx);
     remove_repo_dialog(app, ctx, actions);
-    if app.update_offer.is_some() {
+    if app.tour.is_some() {
+        tour(app, ctx, actions);
+    } else if app.update_offer.is_some() {
         update_prompt(app, ctx, actions);
     } else {
         star_prompt(app, ctx, actions);
@@ -153,10 +163,9 @@ fn sidebar(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         None => String::new(),
         Some(_) => app.head_harness().map(|h| head::display_name(&h).to_string()).unwrap_or_else(|| "no harness".into()),
     };
-    if nav_item(ui, app.view == View::Head, head_dot.or(Some(Dot::Off)), "Head agent", &head_badge)
-        .on_hover_text("An agent that manages Jetboost for you")
-        .clicked()
-    {
+    let head_nav = nav_item(ui, app.view == View::Head, head_dot.or(Some(Dot::Off)), "Head agent", &head_badge);
+    anchor(ui, "head", head_nav.rect);
+    if head_nav.on_hover_text("An agent that manages Jetboost for you").clicked() {
         actions.push(Action::Show(View::Head));
     }
     let board_dot = if app.pinned.iter().any(|id| app.term_dot(*id) == Dot::Working) {
@@ -167,15 +176,14 @@ fn sidebar(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         Dot::Off
     };
     let n = app.pinned.len();
-    if nav_item(ui, app.view == View::Board, Some(board_dot), "Board", &if n > 0 { n.to_string() } else { String::new() })
-        .on_hover_text("Agents side by side, from any project (Ctrl/Cmd+Shift+B)")
-        .clicked()
-    {
+    let board_nav = nav_item(ui, app.view == View::Board, Some(board_dot), "Board", &if n > 0 { n.to_string() } else { String::new() });
+    anchor(ui, "board", board_nav.rect);
+    if board_nav.on_hover_text("Agents side by side, from any project (Ctrl/Cmd+Shift+B)").clicked() {
         actions.push(Action::Show(View::Board));
     }
 
     ui.add_space(10.0);
-    ui.horizontal(|ui| {
+    let projects_row = ui.horizontal(|ui| {
         ui.add_space(4.0);
         ui.label(RichText::new("PROJECTS").small().color(IDLE));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -184,6 +192,7 @@ fn sidebar(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
             }
         });
     });
+    anchor(ui, "projects", projects_row.response.rect);
 
     let bottom_h = 40.0;
     egui::ScrollArea::vertical().auto_shrink([false; 2]).max_height(ui.available_height() - bottom_h).show(ui, |ui| {
@@ -196,14 +205,20 @@ fn sidebar(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                 }
             });
         }
-        for repo in &app.cfg.repos {
+        // dragging a project's name moves it; `blocks` are the projects' extents, top to bottom
+        let mut blocks: Vec<egui::Rect> = vec![];
+        let mut drag: Option<(PathBuf, bool)> = None;
+        let mut first_wt = true;
+        let count = app.cfg.repos.len();
+        for (idx, repo) in app.cfg.repos.iter().enumerate() {
+            let top = ui.cursor().top();
             let name = repo.path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| repo.path.display().to_string());
             let collapsed = app.collapsed.contains(&repo.path);
             ui.add_space(4.0);
             let header = ui.horizontal(|ui| {
                 let (ar, ar_resp) = ui.allocate_exact_size(egui::vec2(12.0, 16.0), egui::Sense::click());
                 chevron(ui.painter(), ar.center(), !collapsed, MUTED);
-                let r = ui.add(egui::Label::new(RichText::new(name.as_str()).strong().color(FG)).sense(egui::Sense::click()));
+                let r = ui.add(egui::Label::new(RichText::new(name.as_str()).strong().color(FG)).sense(egui::Sense::click_and_drag()));
                 if ar_resp.clicked() || r.clicked() {
                     actions.push(Action::ToggleCollapse(repo.path.clone()));
                 }
@@ -223,7 +238,7 @@ fn sidebar(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                     }
                     egui::popup::popup_below_widget(ui, popup, &more, egui::PopupCloseBehavior::CloseOnClick, |ui| {
                         ui.set_min_width(170.0);
-                        project_menu(ui, &repo.path, actions);
+                        project_menu(ui, &repo.path, idx, count, actions);
                     });
                     if ui.small_button("+").on_hover_text("New worktree (Ctrl/Cmd+Shift+N)").clicked() {
                         actions.push(Action::NewWtDialog(repo.path.clone()));
@@ -231,23 +246,55 @@ fn sidebar(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                 });
                 r
             });
-            header.inner.on_hover_text(pretty_path(&repo.path)).context_menu(|ui| project_menu(ui, &repo.path, actions));
-            if collapsed {
-                continue;
+            let r = header.inner;
+            if r.dragged() {
+                drag = Some((repo.path.clone(), false));
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            } else if r.drag_stopped() {
+                drag = Some((repo.path.clone(), true));
             }
-            let Some(wts) = app.worktrees.get(&repo.path) else {
-                ui.label(RichText::new("      loading…").color(MUTED));
-                continue;
-            };
-            for wt in wts {
-                worktree_row(app, ui, &repo.path, wt, actions);
+            let hover = format!("{}\nDrag to reorder", pretty_path(&repo.path));
+            r.on_hover_text(hover).context_menu(|ui| project_menu(ui, &repo.path, idx, count, actions));
+            if !collapsed {
+                match app.worktrees.get(&repo.path) {
+                    None => {
+                        ui.label(RichText::new("      loading…").color(MUTED));
+                    }
+                    Some(wts) => {
+                        for wt in wts {
+                            let before = ui.cursor().top();
+                            worktree_row(app, ui, &repo.path, wt, actions);
+                            if first_wt {
+                                first_wt = false;
+                                let r = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), before..=ui.min_rect().bottom());
+                                anchor(ui, "worktree", r);
+                            }
+                        }
+                    }
+                }
+            }
+            blocks.push(egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.min_rect().bottom()));
+        }
+        if let (Some((path, released)), Some(p)) = (drag, ui.ctx().pointer_latest_pos()) {
+            let to = blocks.iter().position(|b| p.y < b.center().y).unwrap_or(blocks.len());
+            if released {
+                actions.push(Action::MoveRepo(path, to));
+            } else {
+                let y = match blocks.get(to) {
+                    Some(b) => b.top() + 2.0,
+                    None => blocks.last().map_or(0.0, |b| b.bottom() + 2.0),
+                };
+                let x = ui.max_rect().x_range();
+                ui.painter().line_segment([egui::pos2(x.min + 4.0, y), egui::pos2(x.max - 4.0, y)], egui::Stroke::new(2.0_f32, FG));
             }
         }
     });
 
     ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
         ui.add_space(8.0);
-        if nav_item(ui, app.view == View::Settings, None, "Settings", "").clicked() {
+        let settings_nav = nav_item(ui, app.view == View::Settings, None, "Settings", "");
+        anchor(ui, "settings", settings_nav.rect);
+        if settings_nav.clicked() {
             actions.push(Action::Show(if app.view == View::Settings { View::Worktree } else { View::Settings }));
         }
     });
@@ -851,6 +898,12 @@ fn settings_view(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                 actions.push(Action::Update(UpdateChoice::Check));
             }
         });
+        section(ui, "Help", "");
+        row(ui, "Tour", "A short walk through Jetboost's main parts.", &mut |ui| {
+            if ui.button("Take the tour").clicked() {
+                actions.push(Action::Tour(Some(0)));
+            }
+        });
 
         section(
             ui,
@@ -1079,18 +1132,21 @@ fn new_wt_dialog(app: &mut App, ctx: &egui::Context) {
     }
 }
 
-fn project_menu(ui: &mut egui::Ui, repo: &Path, actions: &mut Vec<Action>) {
-    let mut item = |ui: &mut egui::Ui, label: &str, action: Action| {
-        if ui.button(label).clicked() {
+fn project_menu(ui: &mut egui::Ui, repo: &Path, idx: usize, count: usize, actions: &mut Vec<Action>) {
+    let mut item = |ui: &mut egui::Ui, label: &str, enabled: bool, action: Action| {
+        if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
             actions.push(action);
             ui.close_menu();
         }
     };
-    item(ui, "New worktree…", Action::NewWtDialog(repo.to_path_buf()));
-    item(ui, "Open folder", Action::OpenFolder(repo.to_path_buf()));
-    item(ui, "Refresh", Action::Refresh(repo.to_path_buf()));
+    item(ui, "New worktree…", true, Action::NewWtDialog(repo.to_path_buf()));
+    item(ui, "Open folder", true, Action::OpenFolder(repo.to_path_buf()));
+    item(ui, "Refresh", true, Action::Refresh(repo.to_path_buf()));
     ui.separator();
-    item(ui, "Remove project…", Action::RemoveRepoDialog(repo.to_path_buf()));
+    item(ui, "Move up", idx > 0, Action::MoveRepo(repo.to_path_buf(), idx.saturating_sub(1)));
+    item(ui, "Move down", idx + 1 < count, Action::MoveRepo(repo.to_path_buf(), idx + 2));
+    ui.separator();
+    item(ui, "Remove project…", true, Action::RemoveRepoDialog(repo.to_path_buf()));
 }
 
 fn remove_repo_dialog(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
@@ -1204,6 +1260,136 @@ fn star_prompt(app: &App, ctx: &egui::Context, actions: &mut Vec<Action>) {
             }
         });
     });
+}
+
+// ---- tour ---------------------------------------------------------------------------------------
+
+/// Remember where a part of the UI was drawn this frame, so the tour can point at it.
+fn anchor(ui: &egui::Ui, key: &'static str, rect: egui::Rect) {
+    let rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), rect.y_range());
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("tour-anchor", key)), rect));
+}
+
+/// (what to point at, title, text). An empty key, or a part not on screen, centres the card.
+const TOUR: &[(&str, &str, &str)] = &[
+    (
+        "",
+        "Welcome to Jetboost",
+        "Jetboost runs coding agents like Claude Code, Codex and Gemini CLI side by side, each in its own git worktree, so they never step on each other. This takes about a minute.",
+    ),
+    (
+        "projects",
+        "Projects",
+        "Add a project with +: open a folder, create a new repository, or clone one from your GitHub account. Drag a project's name to change the order, or use its three-dot menu.",
+    ),
+    (
+        "worktree",
+        "Worktrees",
+        "Each row is a git worktree with its own branch. Open one to run agents in it. The + next to a project makes a new worktree from any branch.",
+    ),
+    (
+        "",
+        "Status at a glance",
+        "A solid dot means an agent is working. A ring means it finished or is waiting for you, and you get a notification. Grey is idle. Two bars mean Jetboost paused an idle agent to save resources; it resumes its conversation when you come back.",
+    ),
+    (
+        "board",
+        "Board",
+        "Pin agents from any project to the board to watch them side by side.",
+    ),
+    (
+        "head",
+        "Head agent",
+        "An agent that runs Jetboost for you, using the coding agent you have installed. Ask it things like \"make sure my agents keep working\" or \"create a new project\".",
+    ),
+    (
+        "settings",
+        "Settings",
+        "Choose your projects folder, agent commands, auto-pause time and updates. You can take this tour again from here.",
+    ),
+];
+
+fn tour(app: &App, ctx: &egui::Context, actions: &mut Vec<Action>) {
+    let Some(step) = app.tour else { return };
+    let step = step.min(TOUR.len() - 1);
+    let (key, title, text) = TOUR[step];
+    let last = step + 1 == TOUR.len();
+    let screen = ctx.screen_rect();
+    let hole = (!key.is_empty())
+        .then(|| ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("tour-anchor", key)))))
+        .flatten()
+        .filter(|r| screen.contains_rect(*r))
+        .map(|r| r.expand2(egui::vec2(-2.0, 3.0)));
+
+    // shade everything but the highlighted part, and swallow clicks meant for what's beneath
+    egui::Area::new(egui::Id::new("tour-shade")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
+        ui.allocate_rect(screen, egui::Sense::click_and_drag());
+        let shade = Color32::from_black_alpha(185);
+        let p = ui.painter();
+        match hole {
+            Some(h) => {
+                p.rect_filled(egui::Rect::from_min_max(screen.min, egui::pos2(screen.max.x, h.top())), 0.0, shade);
+                p.rect_filled(egui::Rect::from_min_max(egui::pos2(screen.min.x, h.bottom()), screen.max), 0.0, shade);
+                p.rect_filled(egui::Rect::from_min_max(egui::pos2(screen.min.x, h.top()), egui::pos2(h.left(), h.bottom())), 0.0, shade);
+                p.rect_filled(egui::Rect::from_min_max(egui::pos2(h.right(), h.top()), egui::pos2(screen.max.x, h.bottom())), 0.0, shade);
+                p.rect_stroke(h, 6.0, egui::Stroke::new(1.5_f32, FG));
+            }
+            None => {
+                p.rect_filled(screen, 0.0, shade);
+            }
+        }
+    });
+
+    let width = 340.0;
+    let card_h = 190.0;
+    let mut area = egui::Area::new(egui::Id::new("tour-card")).order(egui::Order::Tooltip);
+    area = match hole {
+        Some(h) => {
+            let x = (h.right() + 16.0).min(screen.right() - width - 16.0);
+            let y = h.top().min(screen.bottom() - card_h - 16.0).max(screen.top() + 16.0);
+            area.fixed_pos(egui::pos2(x, y))
+        }
+        None => area.anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO),
+    };
+    area.show(ctx, |ui| {
+        egui::Frame::popup(ui.style()).inner_margin(egui::Margin::same(16.0)).show(ui, |ui| {
+            ui.set_width(width);
+            ui.label(RichText::new(format!("{} of {}", step + 1, TOUR.len())).small().color(IDLE));
+            ui.add_space(2.0);
+            ui.label(RichText::new(title).size(15.0).strong().color(FG));
+            ui.add_space(4.0);
+            ui.label(RichText::new(text).color(MUTED));
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if !last && ui.add(egui::Button::new(RichText::new("Skip tour").color(MUTED)).frame(false)).clicked() {
+                    actions.push(Action::Tour(None));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(primary(if last { "Done" } else { "Next" })).clicked() {
+                        actions.push(Action::Tour(if last { None } else { Some(step + 1) }));
+                    }
+                    if step > 0 && ui.button("Back").clicked() {
+                        actions.push(Action::Tour(Some(step - 1)));
+                    }
+                });
+            });
+        });
+    });
+
+    let (next, back, skip) = ctx.input_mut(|i| {
+        (
+            i.consume_key(egui::Modifiers::NONE, Key::Enter) || i.consume_key(egui::Modifiers::NONE, Key::ArrowRight),
+            i.consume_key(egui::Modifiers::NONE, Key::ArrowLeft),
+            i.consume_key(egui::Modifiers::NONE, Key::Escape),
+        )
+    });
+    if skip || (next && last) {
+        actions.push(Action::Tour(None));
+    } else if next {
+        actions.push(Action::Tour(Some(step + 1)));
+    } else if back && step > 0 {
+        actions.push(Action::Tour(Some(step - 1)));
+    }
 }
 
 fn toast(app: &mut App, ctx: &egui::Context) {

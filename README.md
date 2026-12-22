@@ -33,7 +33,8 @@ The builds aren't signed yet. On Windows, SmartScreen may need *More info → Ru
 
 ## Features
 
-- **Projects → worktrees sidebar.** Every project's git worktrees, each with a live status: a solid dot while an agent works, a ring when one finished or needs you, a pause sign when it's paused.
+- **Projects → worktrees sidebar.** Every project's git worktrees, each with a live status: a solid dot while an agent works, a ring when one finished or needs you, a pause sign when it's paused. Drag projects to put them in the order you want.
+- **Guided tour.** A short walk through the main parts on first launch; take it again from Settings.
 - **One-click worktrees.** Pick a branch, an agent and an optional task. Jetboost runs `git worktree add` and starts the agent on the task.
 - **Notifications.** A native desktop notification when an agent finishes or asks a question (it recognises permission prompts, and agents that send OSC 9/777 notifications or a bell), plus `N working, M waiting` in the window title.
 - **Board.** Pin agents from any project and see them side by side (Ctrl/Cmd+Shift+B).
