@@ -662,7 +662,9 @@ impl App {
         let visible = self.visible();
         let focused = self.window_focused;
         let mut events: Vec<(u64, Attention, String, bool)> = vec![];
+        let mut renamed = false;
         for t in &mut self.terms {
+            renamed |= t.update_title();
             let seen = focused && visible.contains(&t.id);
             let mut ev = None;
             if let Some(msg) = t.take_notice() {
@@ -691,6 +693,9 @@ impl App {
             if seen {
                 t.attention = None;
             }
+        }
+        if renamed {
+            self.save_session();
         }
         for (id, kind, msg, seen) in events {
             let Some(t) = self.terms.iter().find(|t| t.id == id) else { continue };

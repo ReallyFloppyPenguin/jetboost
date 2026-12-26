@@ -1,6 +1,7 @@
 //! A small, fast terminal widget: portable-pty for the process, vt100 for screen state,
 //! egui painter for rendering. One reader thread per terminal; the UI thread only paints.
 
+use crate::chat::ChatName;
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, Sense, Vec2};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use std::io::{Read, Write};
@@ -24,6 +25,7 @@ pub enum Status {
     Exited,
 }
 
+type Parser = vt100::Parser<ChatName>;
 type Writer = Arc<Mutex<Box<dyn Write + Send>>>;
 
 pub struct Terminal {
@@ -36,7 +38,7 @@ pub struct Terminal {
     pub command: Option<String>,
     notice: Arc<Mutex<Option<String>>>,
     run_start: u64,
-    parser: Arc<Mutex<vt100::Parser>>,
+    parser: Arc<Mutex<Parser>>,
     writer: Writer,
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
@@ -121,7 +123,8 @@ impl Terminal {
         let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
         let writer: Writer = Arc::new(Mutex::new(pair.master.take_writer().map_err(|e| e.to_string())?));
 
-        let parser = Arc::new(Mutex::new(vt100::Parser::new(nz(size.rows), nz(size.cols), spec.scrollback)));
+        let chat = ChatName::new(spec.command.as_deref().filter(|_| spec.kind == Kind::Agent), &spec.wt);
+        let parser = Arc::new(Mutex::new(Parser::new_with_callbacks(nz(size.rows), nz(size.cols), spec.scrollback, chat)));
         let last_output = Arc::new(AtomicU64::new(now_ms()));
         let eof = Arc::new(AtomicBool::new(false));
         let notice: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -248,6 +251,17 @@ impl Terminal {
     /// A bell or a notification escape sequence (OSC 9 / 777 / 99) the agent sent since last asked.
     pub fn take_notice(&self) -> Option<String> {
         self.notice.lock().unwrap().take()
+    }
+
+    /// Take the name of the chat the agent is in as its title. Returns whether that changed it.
+    pub fn update_title(&mut self) -> bool {
+        match self.parser.lock().unwrap().callbacks_mut().take() {
+            Some(name) if name != self.title => {
+                self.title = name;
+                true
+            }
+            _ => false,
+        }
     }
 
     fn idle_since(&self) -> u64 {
@@ -580,7 +594,7 @@ impl Drop for Terminal {
 
 /// Feed bytes to the parser, answering terminal queries (cursor position, device attributes,
 /// colour queries) that TUI apps like Codex/Claude Code send at startup and may wait on.
-fn feed(p: &mut vt100::Parser, data: &[u8]) -> (Vec<u8>, Option<String>) {
+fn feed(p: &mut Parser, data: &[u8]) -> (Vec<u8>, Option<String>) {
     let note = scan_notice(data);
     (answer_queries(p, data), note)
 }
@@ -618,7 +632,7 @@ fn scan_notice(data: &[u8]) -> Option<String> {
     found
 }
 
-fn answer_queries(p: &mut vt100::Parser, data: &[u8]) -> Vec<u8> {
+fn answer_queries(p: &mut Parser, data: &[u8]) -> Vec<u8> {
     const QUERIES: &[&[u8]] = &[b"\x1b[6n", b"\x1b[5n", b"\x1b[c", b"\x1b[0c", b"\x1b[>c", b"\x1b[>0c", b"\x1b]10;?", b"\x1b]11;?"];
     let mut replies = Vec::new();
     let mut start = 0;

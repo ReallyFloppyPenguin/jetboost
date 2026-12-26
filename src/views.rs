@@ -373,9 +373,20 @@ fn worktree_row(app: &App, ui: &mut egui::Ui, repo: &Path, wt: &Worktree, action
 struct Tab {
     id: u64,
     title: String,
+    preset: Option<String>,
     dot: Dot,
     paused: bool,
     pinned: bool,
+}
+
+/// An agent's title, cut to fit a tab: chat names can be long.
+fn short_title(title: &str) -> String {
+    const MAX: usize = 32;
+    if title.chars().count() <= MAX {
+        return title.to_string();
+    }
+    let cut: String = title.chars().take(MAX - 1).collect();
+    format!("{}…", cut.trim_end())
 }
 
 fn tabs_for(app: &App, wt: &Path) -> Vec<Tab> {
@@ -383,10 +394,11 @@ fn tabs_for(app: &App, wt: &Path) -> Vec<Tab> {
         .terms
         .iter()
         .filter(|t| t.wt == wt && t.kind != Kind::Head)
-        .map(|t| Tab { id: t.id, title: t.title.clone(), dot: app.term_dot(t.id), paused: false, pinned: app.pinned.contains(&t.id) })
+        .map(|t| Tab { id: t.id, title: t.title.clone(), preset: t.preset.clone(), dot: app.term_dot(t.id), paused: false, pinned: app.pinned.contains(&t.id) })
         .chain(app.paused.iter().filter(|p| p.wt == wt).map(|p| Tab {
             id: p.id,
             title: p.title.clone(),
+            preset: p.preset.clone(),
             dot: Dot::Paused,
             paused: true,
             pinned: app.pinned.contains(&p.id),
@@ -442,7 +454,7 @@ fn worktree_view(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         ui.horizontal(|ui| {
             for t in &tabs {
                 draw_dot(ui, t.dot);
-                let mut label = RichText::new(t.title.as_str());
+                let mut label = RichText::new(short_title(&t.title));
                 if t.paused {
                     label = label.color(IDLE).italics();
                 }
@@ -450,7 +462,8 @@ fn worktree_view(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                 if r.clicked() {
                     actions.push(Action::Activate(wt.clone(), t.id));
                 }
-                r.on_hover_text(if t.paused { "Paused to save resources: click to reopen with its conversation" } else { "Right-click for options" })
+                let hint = if t.paused { "Paused to save resources: click to reopen with its conversation" } else { "Right-click for options" };
+                r.on_hover_text(format!("{} · {}\n{hint}", t.preset.as_deref().unwrap_or("Shell"), t.title))
                     .context_menu(|ui| {
                         if ui.button(if t.pinned { "Unpin from board" } else { "Pin to board" }).clicked() {
                             actions.push(Action::TogglePin(t.id));
@@ -589,7 +602,7 @@ fn board_pane(app: &mut App, ui: &mut egui::Ui, id: u64, focus: Option<u64>, fon
     egui::Frame::none().fill(BG).inner_margin(egui::Margin::symmetric(10.0, 5.0)).show(ui, |ui| {
         ui.horizontal(|ui| {
             draw_dot(ui, dot);
-            ui.label(RichText::new(title.as_str()).strong().color(FG));
+            ui.label(RichText::new(short_title(&title)).strong().color(FG));
             ui.label(RichText::new(if branch.is_empty() { project.clone() } else { format!("{project} · {branch}") }).small().color(MUTED));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("×").on_hover_text("Unpin from board").clicked() {

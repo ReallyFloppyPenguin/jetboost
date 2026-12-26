@@ -97,7 +97,9 @@ jetboost ctl notify <text>                   # show the user a desktop notificat
 Agent states: `working`, `needs-input` (asked a question), `done` (finished, not yet looked at),
 `idle`, `paused` (terminal closed to save resources; `resume` reopens it), `exited`.
 `wait` prints one line: `<id> <needs-input|done> <project> <branch> <agent>`, or `timeout`.
-Agent names are the presets in Jetboost's settings, such as `Claude`, `Codex`, `Gemini`, `Shell`.
+An agent is listed under the name of its chat once it has one (Claude Code, Codex, OpenCode), until then
+under its preset's name. Refer to agents by id: names change. For `start`, `<agent>` is a preset from
+Jetboost's settings, such as `Claude`, `Codex`, `Gemini`, `Shell`.
 
 ## Keeping agents working
 
