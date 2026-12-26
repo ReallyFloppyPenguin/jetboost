@@ -10,7 +10,7 @@
 It runs many AI coding agents side by side: **Claude Code, OpenAI Codex CLI, Gemini CLI, OpenCode, Aider**, or any CLI agent.
 Each one works in its own **git worktree**, so parallel agents never overwrite each other's files.
 
-It has no Electron, no webview and no Node runtime. It's a single **6 MB binary** that sits at under 2% CPU when idle, a lightweight alternative to Electron-based ADEs.
+It has no Electron and no Node runtime. It's a **7 MB binary** that sits at under 2% CPU when idle, a lightweight alternative to Electron-based ADEs.
 
 **[Website](https://reallyfloppypenguin.github.io/jetboost/) · [Download](https://github.com/ReallyFloppyPenguin/jetboost/releases)**
 
@@ -39,12 +39,13 @@ The builds aren't signed yet. On Windows, SmartScreen may need *More info → Ru
 - **One-click worktrees.** Pick a branch, an agent and an optional task. Jetboost runs `git worktree add` and starts the agent on the task.
 - **Notifications.** A native desktop notification when an agent finishes or asks a question (it recognises permission prompts, and agents that send OSC 9/777 notifications or a bell), plus `N working, M waiting` in the window title.
 - **Board.** Pin agents from any project and see them side by side (Ctrl/Cmd+Shift+B).
+- **Browser for research.** Open web pages, highlight passages and write notes as you read. They're saved per page, and highlights are there when you come back. When you're done, pick an agent and send it your notes (Ctrl/Cmd+Shift+O). It's a separate small program around your system's own web engine, which only runs while its window is open.
 - **Pause and resume.** An agent idle for 15 minutes (configurable) has its terminal closed to free memory, unless it's running background jobs such as a dev server or test watcher. Open its project again and it comes back with its conversation (`claude --continue`, `codex resume --last`). Agents you had open come back after a restart too.
 - **Head agent.** An agent that manages Jetboost, running on whichever harness you have installed (Claude Code, Codex, Gemini CLI or OpenCode). Ask it to "make sure my agents keep working", "create a new project", or "clone my repo and start an agent on it". It drives Jetboost through `jetboost ctl`.
 - **Projects folder, like Orca.** Open any repository, create a new one, or clone from your GitHub account (through the `gh` CLI) into your projects folder.
 - **Built-in terminals.** Real PTYs on every OS (ConPTY on Windows), truecolor, scrollback, selection and copy, bracketed paste, and replies to terminal queries, so TUI agents work properly.
 - **Changes panel.** Live `git status` and the diff for the selected worktree.
-- **Updates.** When a new release is out, Jetboost asks "Would you like to update?" and, on yes, downloads it, checks it against the release's SHA256SUMS, swaps it in and restarts with your agents where they were. A `.deb` install hands the new package to your software installer instead. Turn it off in Settings.
+- **Updates.** When a new release is out, Jetboost asks "Would you like to update?" and, on yes, downloads it, checks it against the release's SHA256SUMS, swaps it in and restarts. On Linux and macOS everything in your terminals keeps running through the restart; on Windows, where that isn't possible, an update waits until you close Jetboost if anything is open. A `.deb` install hands the new package to your software installer, then offers to restart. Turn it off in Settings.
 - **Settings page** for folders, agent presets (command, task template, resume command), pause timeout, notifications, shell, font and editor.
 
 ## `jetboost ctl`
@@ -71,6 +72,7 @@ It talks to the app over a localhost socket. A random token in a file only you c
 | Close tab | Ctrl+Shift+W | Cmd+Shift+W |
 | New worktree | Ctrl+Shift+N | Cmd+Shift+N |
 | Board | Ctrl+Shift+B | Cmd+Shift+B |
+| Browser | Ctrl+Shift+O | Cmd+Shift+O |
 | Toggle changes panel | Ctrl+Shift+D | Cmd+Shift+D |
 | Copy selection / interrupt | Ctrl+C (copies when text is selected, otherwise sends ^C) | Cmd+C |
 | Paste | Ctrl+V / Ctrl+Shift+V | Cmd+V |
@@ -84,18 +86,21 @@ cargo build --release
 ```
 
 Jetboost needs `git` on your PATH, and `gh` to clone from GitHub. On Linux it runs on X11 or Wayland.
+The browser is a second program, `jetboost-browser`: build it with `cargo build --release --workspace` (on Linux that needs `libwebkit2gtk-4.1-dev`; running it needs `libwebkit2gtk-4.1-0`).
 Releases are built by `.github/workflows/release.yml`: push a `v*` tag matching the version in `Cargo.toml`, and it builds, packages (`packaging/package.sh`), smoke-tests and publishes every installer.
 
 ## Where things live
 
 - Config, session and the head agent's folder: `~/.config/jetboost/` (Linux), `%APPDATA%\jetboost\` (Windows), `~/Library/Application Support/jetboost/` (macOS)
 - Projects you create or clone: `~/jetboost-projects/` · new worktrees: `~/jetboost-workspaces/<project>/<branch>` (both can be changed in Settings)
+- Browser notes: the `browser/notes/` folder next to the config, one file per page. Notes you send go to `.jetboost/` in the agent's worktree, which git ignores.
 - Every terminal gets `JETBOOST_WORKTREE=<path>` and can run `jetboost ctl`.
 
 ## Design notes
 
-- **Dependencies:** `eframe` (accesskit and persistence off), `portable-pty`, `vt100`, `serde`/`serde_json` and `dirs`. Git and GitHub go through the `git` and `gh` CLIs; notifications through the OS's own notifier.
+- **Dependencies:** `eframe` (accesskit and persistence off), `portable-pty`, `vt100`, `serde`/`serde_json`, `dirs`, and `libc` on Unix. The browser adds `wry` and `tao`, in its own program. Git and GitHub go through the `git` and `gh` CLIs; notifications through the OS's own notifier.
 - **Threads:** one reader thread per terminal parses into a `vt100` screen. The UI thread only paints, and repaints on output or every 10 seconds when idle.
+- **Restarting:** on Unix the new version replaces the old one inside the same process (`exec`), so terminals and their programs carry on (`src/handover.rs`).
 - **Release profile:** fat LTO, one codegen unit, `panic=abort`, stripped.
 
 ## Why git worktrees for AI agents?

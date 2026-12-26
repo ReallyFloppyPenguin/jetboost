@@ -3,7 +3,9 @@
 //!
 //! Install kinds and how each updates:
 //! - Windows setup (per-user, %LOCALAPPDATA%\Programs): run the new installer silently, restart.
+//!   With terminals open it runs when Jetboost is closed instead: Windows can't keep them open.
 //! - Windows zip / Linux tar.gz / AppImage / macOS .app in a folder you own: replace in place, restart.
+//!   Terminals keep running across the restart, except on Windows (see handover.rs).
 //! - Linux .deb (in /usr/bin) or anything else not writable: download the package and hand it to the
 //!   system's installer, or open the release page.
 
@@ -106,8 +108,11 @@ fn writable(dir: &Path) -> bool {
     ok
 }
 
-fn exe() -> Option<PathBuf> {
-    std::env::current_exe().ok().and_then(|p| p.canonicalize().ok().or(Some(p)))
+pub fn exe() -> Option<PathBuf> {
+    // inside an AppImage this is the program in its mount, not the AppImage
+    let p = std::env::current_exe().ok()?;
+    let p = p.to_string_lossy().strip_suffix(" (deleted)").map(PathBuf::from).unwrap_or(p);
+    p.canonicalize().ok().or(Some(p))
 }
 
 /// The .app bundle the running binary lives in (…/Jetboost.app/Contents/MacOS/jetboost).
@@ -156,7 +161,8 @@ pub fn describe(kind: Install) -> &'static str {
     match kind {
         Install::LinuxDeb => "Jetboost will download the new .deb and open it in your software installer.",
         Install::Manual => "Jetboost will open the download page.",
-        _ => "Jetboost will download it and restart. Your agents reopen where they left off.",
+        Install::WindowsSetup | Install::WindowsZip => "Nothing you have running is stopped: with terminals open, the new version starts the next time you open Jetboost.",
+        _ => "Jetboost will download it and restart. Everything in your terminals keeps running.",
     }
 }
 
@@ -174,8 +180,11 @@ fn asset_name(kind: Install, v: &str) -> Option<String> {
 
 /// What happened after an update ran.
 pub enum Outcome {
-    /// The new version was started; quit this one.
-    Restart,
+    /// The new version is in place at this path: switch to it.
+    Restart(PathBuf),
+    /// Windows setup: runs once Jetboost has quit. The path is what to start afterwards.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Setup { installer: PathBuf, exe: PathBuf },
     /// Handed off to the system (installer or browser); keep running.
     HandedOff(String),
 }
@@ -208,28 +217,23 @@ fn install(rel: &Release) -> Result<Outcome, String> {
 
     match kind {
         Install::WindowsSetup => {
-            // Wait for us to quit, install silently, then start the new version.
-            let script = format!(
-                "Start-Sleep -Seconds 2; Start-Process -Wait -FilePath '{}' -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART'; Start-Process -FilePath '{}'",
-                ps_quote(&file_s),
-                ps_quote(&exe.to_string_lossy())
-            );
-            quiet(Command::new("powershell").args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script]))
-                .spawn()
-                .map_err(|e| e.to_string())?;
-            Ok(Outcome::Restart)
+            Ok(Outcome::Setup { installer: file, exe })
         }
         Install::WindowsZip | Install::LinuxArchive => {
             extract(&file, &work)?;
             let name = if cfg!(windows) { "jetboost.exe" } else { "jetboost" };
             let new = find(&work, name).ok_or("the download didn't contain Jetboost")?;
+            // the browser first: if that fails, the old Jetboost is still in place
+            if let Some(b) = find(&work, crate::browser::PROGRAM) {
+                replace_file(&b, &exe.with_file_name(crate::browser::PROGRAM))?;
+            }
             replace_file(&new, &exe)?;
-            relaunch(&exe)
+            Ok(Outcome::Restart(exe))
         }
         Install::AppImage => {
             let target = PathBuf::from(std::env::var_os("APPIMAGE").ok_or("not an AppImage")?);
             replace_file(&file, &target)?;
-            relaunch(&target)
+            Ok(Outcome::Restart(target))
         }
         Install::MacApp => {
             let bundle = mac_bundle(&exe).ok_or("not inside an .app")?;
@@ -247,8 +251,7 @@ fn install(rel: &Release) -> Result<Outcome, String> {
                 let _ = std::fs::rename(&old, &bundle);
                 return Err(e.to_string());
             }
-            Command::new("open").arg("-n").arg(&bundle).spawn().map_err(|e| e.to_string())?;
-            Ok(Outcome::Restart)
+            Ok(Outcome::Restart(bundle.join("Contents/MacOS/jetboost")))
         }
         Install::LinuxDeb => {
             // Installing system packages needs the user's say-so: let their installer ask.
@@ -339,9 +342,14 @@ fn replace_file(new: &Path, target: &Path) -> Result<(), String> {
         let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755));
     }
     let _ = std::fs::remove_file(&old);
-    std::fs::rename(target, &old).map_err(|e| e.to_string())?;
+    let had = target.exists();
+    if had {
+        std::fs::rename(target, &old).map_err(|e| e.to_string())?;
+    }
     if let Err(e) = std::fs::rename(&staged, target) {
-        let _ = std::fs::rename(&old, target);
+        if had {
+            let _ = std::fs::rename(&old, target);
+        }
         return Err(e.to_string());
     }
     if !cfg!(windows) {
@@ -350,22 +358,56 @@ fn replace_file(new: &Path, target: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn relaunch(exe: &Path) -> Result<Outcome, String> {
+/// Start the new version next to this one, which is about to quit.
+pub fn launch(exe: &Path) -> Result<(), String> {
     let mut c = Command::new(exe);
     // The new process must not inherit our AppImage mount details.
     c.env_remove("APPDIR").env_remove("ARGV0");
-    c.spawn().map_err(|e| e.to_string())?;
-    Ok(Outcome::Restart)
+    c.spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Windows: wait for us to quit, install silently, then start the new version if asked to.
+pub fn run_setup(installer: &Path, start: Option<&Path>) -> Result<(), String> {
+    let mut script = format!(
+        "Start-Sleep -Seconds 2; Start-Process -Wait -FilePath '{}' -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART'",
+        ps_quote(&installer.to_string_lossy())
+    );
+    if let Some(exe) = start {
+        script += &format!("; Start-Process -FilePath '{}'", ps_quote(&exe.to_string_lossy()));
+    }
+    quiet(Command::new("powershell").args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// The program to start for a Jetboost like this one, even if an update has replaced its file.
+pub fn program() -> Option<PathBuf> {
+    if let Some(a) = std::env::var_os("APPIMAGE") {
+        return Some(a.into());
+    }
+    let exe = std::env::current_exe().ok()?;
+    // Linux marks a replaced file this way
+    Some(match exe.to_string_lossy().strip_suffix(" (deleted)") {
+        Some(p) => PathBuf::from(p),
+        None => exe,
+    })
+}
+
+/// Has a package manager put a new version where this one was started from?
+pub fn replaced() -> bool {
+    cfg!(target_os = "linux")
+        && std::env::var_os("APPIMAGE").is_none()
+        && std::env::current_exe().is_ok_and(|e| e.to_string_lossy().ends_with(" (deleted)"))
+        && program().is_some_and(|p| p.exists())
 }
 
 fn ps_quote(s: &str) -> String {
     s.replace('\'', "''")
 }
 
-/// Remove the previous executable left behind by a Windows in-place update.
+/// Remove the previous executables left behind by a Windows in-place update.
 pub fn cleanup() {
-    if let Some(old) = exe().map(|e| e.with_extension("old")) {
-        let _ = std::fs::remove_file(old);
+    if let Some(exe) = exe() {
+        let _ = std::fs::remove_file(exe.with_extension("old"));
+        let _ = std::fs::remove_file(exe.with_file_name(crate::browser::PROGRAM).with_extension("old"));
     }
 }
 

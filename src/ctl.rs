@@ -130,6 +130,8 @@ const USAGE: &str = "usage: jetboost ctl <command> [args]
   new-project <name>             create an empty git project in the projects folder
   clone <owner/repo>             clone a GitHub repo into the projects folder
   repos                          list your GitHub repos
+  browse [address]               open the note-taking browser
+  restart                        restart Jetboost, keeping terminals running (not on Windows)
   notify <text>                  show a desktop notification";
 
 /// The client: `jetboost ctl <cmd> args…`. Returns the process exit code.

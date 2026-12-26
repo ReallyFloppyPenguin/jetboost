@@ -1,13 +1,21 @@
+[workspace]
+members = ["browser"]
+# plain `cargo build` builds only Jetboost, which needs no web engine
+default-members = ["."]
+
+[workspace.package]
+version = "0.1.7"
+
 [package]
 name = "jetboost"
-version = "0.1.6"
+version.workspace = true
 edition = "2021"
 description = "Lightweight native Agent Development Environment (ADE): run Claude Code, Codex, Gemini CLI and other AI coding agents in parallel git worktrees"
 license = "MIT"
 repository = "https://github.com/ReallyFloppyPenguin/jetboost"
 homepage = "https://reallyfloppypenguin.github.io/jetboost/"
 readme = "README.md"
-exclude = ["docs/", ".github/"]
+exclude = ["docs/", ".github/", "browser/"]
 keywords = ["ai-agents", "claude-code", "git-worktree", "terminal", "developer-tools"]
 categories = ["development-tools", "command-line-utilities", "gui"]
 
@@ -21,6 +29,10 @@ vt100 = "0.18.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dirs = "5"
+
+# Keeping terminals open while an update replaces the running program
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

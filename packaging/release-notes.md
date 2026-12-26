@@ -9,9 +9,15 @@ Download the file for your computer.
 
 The `.zip` and `.tar.gz` files hold the same app, unpacked, if you'd rather not install it. `SHA256SUMS.txt` lists every file's checksum.
 
+**New in 0.1.7**
+- A built-in browser: open sites, highlight text, take notes, and send them to an agent. Open it from the sidebar or with Ctrl/Cmd+Shift+O.
+- Updates no longer stop what's running. On Linux and macOS, Jetboost restarts in place; on Windows, the update waits until you close Jetboost.
+- **Updating from 0.1.6 or older stops running terminals one last time**, because the old version carries out that update. If you use the `.zip` or `.tar.gz`, download this version again by hand to get the browser.
+
 **First-run notes**
 - The builds aren't signed yet. Windows SmartScreen may say "unrecognized app": click *More info → Run anyway*. On macOS, right-click → Open, or run `xattr -dr com.apple.quarantine /Applications/Jetboost.app`.
 - Jetboost needs `git`. Install the coding agents you want to use (Claude Code, Codex, Gemini CLI, OpenCode, Aider) so they're on your PATH; the head agent runs on whichever one it finds.
+- On Linux, the built-in browser needs WebKitGTK: `sudo apt install libwebkit2gtk-4.1-0`, or your distribution's `webkit2gtk-4.1` package. Everything else works without it.
 - Cloning from GitHub uses the [GitHub CLI](https://cli.github.com): run `gh auth login` once.
 - The same binary is the command-line tool: `jetboost .` opens the current repository, and `jetboost ctl help` lists the commands the head agent uses.
 

@@ -1,11 +1,13 @@
 #![cfg_attr(all(not(debug_assertions), windows), windows_subsystem = "windows")]
 
 mod app;
+mod browser;
 mod chat;
 mod config;
 mod ctl;
 mod git;
 mod github;
+mod handover;
 mod head;
 mod notify;
 mod pick;

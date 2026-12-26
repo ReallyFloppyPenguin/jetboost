@@ -33,6 +33,7 @@ pub enum GitMsg {
     Harnesses(Vec<String>),
     PauseCheck { id: u64, busy: bool },
     AskStar,
+    Browser(crate::browser::Event),
     Picked { target: crate::app::PickTarget, result: Result<Option<PathBuf>, String> },
     /// Ok(Some) = a newer release; manual = the user pressed "Check for updates"
     Update { result: Result<Option<crate::update::Release>, String>, manual: bool },

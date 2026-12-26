@@ -6,7 +6,7 @@ use eframe::egui::{self, Color32, FontId, Pos2, Rect, Sense, Vec2};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -26,6 +26,10 @@ pub enum Status {
 }
 
 type Parser = vt100::Parser<ChatName>;
+#[cfg(unix)]
+type Reader = std::fs::File;
+#[cfg(not(unix))]
+type Reader = Box<dyn Read + Send>;
 type Writer = Arc<Mutex<Box<dyn Write + Send>>>;
 
 pub struct Terminal {
@@ -40,8 +44,10 @@ pub struct Terminal {
     run_start: u64,
     parser: Arc<Mutex<Parser>>,
     writer: Writer,
-    master: Box<dyn MasterPty + Send>,
-    child: Box<dyn Child + Send + Sync>,
+    pty: Pty,
+    /// held by the reader thread while it handles output, so a restart can't lose any
+    #[cfg(unix)]
+    gate: Arc<Mutex<()>>,
     last_output: Arc<AtomicU64>,
     last_input: u64,
     eof: Arc<AtomicBool>,
@@ -55,6 +61,87 @@ pub struct Terminal {
     was_working: bool,
     size: (u16, u16),
     sel: Option<((u16, u16), (u16, u16))>,
+}
+
+/// The terminal device and the program in it: started by us, or by the Jetboost we replaced.
+enum Pty {
+    Own { master: Box<dyn MasterPty + Send>, child: Box<dyn Child + Send + Sync> },
+    #[cfg(unix)]
+    Adopted { master: std::fs::File, pid: u32 },
+}
+
+impl Pty {
+    fn resize(&self, rows: u16, cols: u16) {
+        match self {
+            Pty::Own { master, .. } => {
+                let _ = master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
+            }
+            #[cfg(unix)]
+            Pty::Adopted { master, .. } => {
+                use std::os::fd::AsRawFd;
+                let size = libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };
+                unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ as _, &size as *const _) };
+            }
+        }
+    }
+
+    fn ended(&mut self) -> bool {
+        match self {
+            Pty::Own { child, .. } => matches!(child.try_wait(), Ok(Some(_))),
+            #[cfg(unix)]
+            Pty::Adopted { pid, .. } => crate::handover::exit_code(*pid).is_some(),
+        }
+    }
+
+    fn pid(&self) -> Option<u32> {
+        match self {
+            Pty::Own { child, .. } => child.process_id(),
+            #[cfg(unix)]
+            Pty::Adopted { pid, .. } => Some(*pid),
+        }
+    }
+
+    fn kill(&mut self) {
+        match self {
+            Pty::Own { child, .. } => {
+                let _ = child.kill();
+            }
+            #[cfg(unix)]
+            Pty::Adopted { pid, .. } => {
+                // like closing a terminal window; insist if that's ignored
+                let pid = *pid;
+                unsafe { libc::kill(pid as i32, libc::SIGHUP) };
+                std::thread::spawn(move || {
+                    for _ in 0..5 {
+                        if crate::handover::exit_code(pid).is_some() {
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    let _ = crate::handover::exit_code(pid);
+                });
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn fd(&self) -> Option<i32> {
+        use std::os::fd::AsRawFd;
+        match self {
+            Pty::Own { master, .. } => master.as_raw_fd(),
+            Pty::Adopted { master, .. } => Some(master.as_raw_fd()),
+        }
+    }
+}
+
+/// Lines typed by `send_line` whose Enter is still to come.
+static PENDING_ENTERS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(unix)]
+pub fn typing() -> bool {
+    PENDING_ENTERS.load(Ordering::Relaxed) > 0
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -120,23 +207,115 @@ impl Terminal {
 
         let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
         drop(pair.slave);
-        let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
-        let writer: Writer = Arc::new(Mutex::new(pair.master.take_writer().map_err(|e| e.to_string())?));
+        let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        let reader = {
+            use std::os::fd::BorrowedFd;
+            let fd = pair.master.as_raw_fd().ok_or("the terminal has no file descriptor")?;
+            let fd = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned().map_err(|e| e.to_string())?;
+            std::fs::File::from(fd)
+        };
+        #[cfg(not(unix))]
+        let reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
+        Self::start(spec, Pty::Own { master: pair.master, child }, reader, writer, "", ctx)
+    }
 
+    /// Carry on with a terminal from the Jetboost we replaced.
+    #[cfg(unix)]
+    pub fn adopt(t: crate::handover::TermState, scrollback: usize, ctx: egui::Context) -> Result<Self, String> {
+        let master = std::fs::File::from(crate::handover::adopt_fd(t.fd).ok_or("the terminal was closed")?);
+        let reader = master.try_clone().map_err(|e| e.to_string())?;
+        let writer = master.try_clone().map_err(|e| e.to_string())?;
+        let spec = SpawnSpec {
+            id: t.id,
+            wt: t.wt,
+            title: t.title,
+            preset: t.preset,
+            kind: match t.kind.as_str() {
+                "head" => Kind::Head,
+                "shell" => Kind::Shell,
+                _ => Kind::Agent,
+            },
+            env: vec![],
+            shell: String::new(),
+            command: t.command,
+            rows: t.rows.max(2),
+            cols: t.cols.max(10),
+            scrollback,
+        };
+        let pty = Pty::Adopted { master, pid: t.pid };
+        let mut term = Self::start(spec, pty, reader, Box::new(writer), &t.screen, ctx)?;
+        term.asking = t.asking;
+        term.attention = t.attention.map(|input| if input { Attention::NeedsInput } else { Attention::Done });
+        Ok(term)
+    }
+
+    /// Stop reading output, for handing this terminal over. None if it's too busy right now.
+    #[cfg(unix)]
+    pub fn hold(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        let start = Instant::now();
+        while start.elapsed().as_millis() < 1500 {
+            if let Ok(g) = self.gate.try_lock() {
+                return Some(g);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        None
+    }
+
+    /// Everything the next Jetboost needs to carry on with this terminal. Call while it's held.
+    #[cfg(unix)]
+    pub fn state(&self) -> Option<crate::handover::TermState> {
+        Some(crate::handover::TermState {
+            id: self.id,
+            wt: self.wt.clone(),
+            title: self.title.clone(),
+            preset: self.preset.clone(),
+            kind: match self.kind {
+                Kind::Agent => "agent",
+                Kind::Shell => "shell",
+                Kind::Head => "head",
+            }
+            .into(),
+            command: self.command.clone(),
+            fd: self.pty.fd()?,
+            pid: self.pid()?,
+            rows: self.size.0,
+            cols: self.size.1,
+            screen: redraw(self.parser.lock().unwrap().screen_mut()),
+            asking: self.asking,
+            attention: self.attention.map(|a| a == Attention::NeedsInput),
+        })
+    }
+
+    /// `drawn`: escape codes for what is already on screen.
+    fn start(spec: SpawnSpec, pty: Pty, mut reader: Reader, writer: Box<dyn Write + Send>, drawn: &str, ctx: egui::Context) -> Result<Self, String> {
+        let size = (spec.rows.max(2), spec.cols.max(10));
+        let writer: Writer = Arc::new(Mutex::new(writer));
         let chat = ChatName::new(spec.command.as_deref().filter(|_| spec.kind == Kind::Agent), &spec.wt);
-        let parser = Arc::new(Mutex::new(Parser::new_with_callbacks(nz(size.rows), nz(size.cols), spec.scrollback, chat)));
+        let mut parser = Parser::new_with_callbacks(nz(size.0), nz(size.1), spec.scrollback, chat);
+        parser.process(drawn.as_bytes());
+        let parser = Arc::new(Mutex::new(parser));
         let last_output = Arc::new(AtomicU64::new(now_ms()));
         let eof = Arc::new(AtomicBool::new(false));
         let notice: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        #[cfg(unix)]
+        let gate = Arc::new(Mutex::new(()));
 
         {
             let (parser, writer, last_output, eof, notice) =
                 (parser.clone(), writer.clone(), last_output.clone(), eof.clone(), notice.clone());
+            #[cfg(unix)]
+            let gate = gate.clone();
             std::thread::Builder::new()
                 .name(format!("pty-{}", spec.id))
                 .spawn(move || {
                     let mut buf = vec![0u8; 64 * 1024];
                     loop {
+                        #[cfg(unix)]
+                        wait_readable(&reader);
+                        #[cfg(unix)]
+                        let _busy = gate.lock().unwrap();
                         match reader.read(&mut buf) {
                             Ok(0) | Err(_) => break,
                             Ok(n) => {
@@ -174,8 +353,9 @@ impl Terminal {
             run_start: 0,
             parser,
             writer,
-            master: pair.master,
-            child,
+            pty,
+            #[cfg(unix)]
+            gate,
             last_output,
             last_input: 0,
             eof,
@@ -184,7 +364,7 @@ impl Terminal {
             asking: false,
             answered: vec![],
             was_working: false,
-            size: (size.rows, size.cols),
+            size,
             sel: None,
         })
     }
@@ -217,18 +397,20 @@ impl Terminal {
         }
         self.write(&bytes);
         let writer = self.writer.clone();
+        PENDING_ENTERS.fetch_add(1, Ordering::Relaxed);
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(250));
             let mut w = writer.lock().unwrap();
             let _ = w.write_all(b"\r");
             let _ = w.flush();
+            PENDING_ENTERS.fetch_sub(1, Ordering::Relaxed);
         });
     }
 
     /// Poll process state. Returns how long the agent had been working when it just went
     /// from Working to Idle, if it did.
     pub fn tick(&mut self) -> Option<u64> {
-        if !self.exited && (self.eof.load(Ordering::Relaxed) || matches!(self.child.try_wait(), Ok(Some(_)))) {
+        if !self.exited && (self.eof.load(Ordering::Relaxed) || self.pty.ended()) {
             self.exited = true;
         }
         let working = self.status() == Status::Working;
@@ -273,7 +455,7 @@ impl Terminal {
     }
 
     pub fn pid(&self) -> Option<u32> {
-        self.child.process_id()
+        self.pty.pid()
     }
 
     /// The last `n` non-empty lines on screen, as plain text.
@@ -304,6 +486,20 @@ impl Terminal {
             .collect()
     }
 
+    /// A menu or yes/no question is on screen, where typed text could pick an answer.
+    pub fn at_menu(&self) -> bool {
+        const MENUS: &[&str] = &[
+            "❯ 1.", "❯ 2.", "❯ 3.", "› 1.", "› 2.", "› 3.", "1. yes", "(y/n)", "[y/n]", "(yes/no)", "press enter", "enter to confirm", "trust this",
+        ];
+        let tail = self.screen_tail(12).to_lowercase();
+        MENUS.iter().any(|m| tail.contains(m))
+    }
+
+    /// The program is up and reading input: agents turn on bracketed paste when they are.
+    pub fn accepts_input(&self) -> bool {
+        self.parser.lock().unwrap().screen().bracketed_paste()
+    }
+
     pub fn is_exited(&self) -> bool {
         self.exited
     }
@@ -329,7 +525,7 @@ impl Terminal {
         }
         self.size = (rows, cols);
         self.parser.lock().unwrap().set_size(nz(rows), nz(cols));
-        let _ = self.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
+        self.pty.resize(rows, cols);
         self.sel = None;
     }
 
@@ -338,7 +534,9 @@ impl Terminal {
     }
 
     pub fn kill(&mut self) {
-        let _ = self.child.kill();
+        if !self.exited {
+            self.pty.kill();
+        }
     }
 
     /// Draw the terminal into the remaining space of `ui` and handle its input.
@@ -588,8 +786,50 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        let _ = self.child.kill();
+        if !self.exited {
+            self.pty.kill();
+        }
     }
+}
+
+/// Wait for output without taking it, so it stays in the terminal if we're replaced meanwhile.
+#[cfg(unix)]
+fn wait_readable(f: &std::fs::File) {
+    use std::os::fd::AsRawFd;
+    let mut p = libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    while unsafe { libc::poll(&mut p, 1, -1) } < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {}
+}
+
+/// Escape codes that bring a new, empty terminal of the same size to the same state, with its
+/// scrollback. A full-screen program's screen comes back, but not what it is covering.
+#[cfg(any(unix, test))]
+fn redraw(s: &mut vt100::Screen) -> String {
+    let (rows, cols) = (s.size().0.get(), s.size().1.get());
+    let alt = s.alternate_screen();
+    let mut out = String::new();
+    if alt {
+        out.push_str("\x1b[?1049h");
+    } else {
+        s.set_scrollback(usize::MAX);
+        let total = s.scrollback();
+        let mut left = total;
+        while left > 0 {
+            s.set_scrollback(left);
+            let n = left.min(rows.into());
+            for line in s.rows_formatted(0, cols).take(n) {
+                out += &line;
+                out.push_str("\x1b[m\r\n");
+            }
+            left -= n;
+        }
+        s.set_scrollback(0);
+        if total > 0 {
+            // push the last of it off the top
+            out += &"\r\n".repeat(usize::from(rows) - 1);
+        }
+    }
+    out += &s.state_formatted();
+    out
 }
 
 /// Feed bytes to the parser, answering terminal queries (cursor position, device attributes,
@@ -779,4 +1019,49 @@ fn brighten(c: vt100::Color, current: Color32) -> Color32 {
 
 fn nz(n: u16) -> std::num::NonZeroU16 {
     std::num::NonZeroU16::new(n.max(1)).unwrap_or(std::num::NonZeroU16::MIN)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parser() -> Parser {
+        Parser::new_with_callbacks(nz(5), nz(20), 100, ChatName::new(None, std::path::Path::new("/")))
+    }
+
+    fn everything(p: &mut Parser) -> Vec<String> {
+        let s = p.screen_mut();
+        s.set_scrollback(usize::MAX);
+        let mut out = vec![];
+        for n in (0..=s.scrollback()).rev() {
+            s.set_scrollback(n);
+            out.push(s.contents_formatted());
+        }
+        out
+    }
+
+    #[test]
+    fn redraws_the_same_terminal() {
+        let mut a = parser();
+        for i in 0..23 {
+            a.process(format!("\x1b[3{}mline {i}\x1b[m plain\r\n", i % 8).as_bytes());
+        }
+        a.process("\x1b[?2004h\x1b[1mprompt ❯ a line that wraps".as_bytes());
+        let drawn = redraw(a.screen_mut());
+        let mut b = parser();
+        b.process(drawn.as_bytes());
+        assert!(b.screen().bracketed_paste());
+        assert_eq!(a.screen().cursor_position(), b.screen().cursor_position());
+        assert_eq!(everything(&mut a), everything(&mut b));
+    }
+
+    #[test]
+    fn redraws_a_full_screen_program() {
+        let mut a = parser();
+        a.process(b"shell\r\n\x1b[?1049h\x1b[2;3Hhi\x1b[?1000h\x1b[?1006h");
+        let mut b = parser();
+        b.process(redraw(a.screen_mut()).as_bytes());
+        assert!(b.screen().alternate_screen());
+        assert_eq!(a.screen().state_formatted(), b.screen().state_formatted());
+    }
 }

@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Jetboost</title>
+<style>
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  :root { color-scheme: dark; }
+  html, body { height: 100%; margin: 0; }
+  body { display: flex; flex-direction: column; background: #0a0a0a; color: #fafafa; font: 13px/1.45 system-ui, sans-serif; border-right: 1px solid #262626; cursor: default; user-select: none; -webkit-user-select: none; }
+  header, footer { padding: 10px 12px; }
+  header { border-bottom: 1px solid #262626; }
+  footer { border-top: 1px solid #262626; display: grid; gap: 8px; }
+  main { flex: 1; overflow-y: auto; padding: 12px; }
+  button, input, textarea, select { font: inherit; color: inherit; background: #171717; border: 1px solid #262626; border-radius: 6px; }
+  button { padding: 5px 9px; cursor: pointer; }
+  button:hover:not(:disabled) { background: #262626; }
+  button:disabled { color: #737373; cursor: default; }
+  :focus-visible { outline: 2px solid #a3a3a3; outline-offset: 1px; }
+  input, textarea, select { width: 100%; padding: 7px 9px; }
+  textarea { resize: none; field-sizing: content; min-height: 34px; max-height: 220px; display: block; }
+  select { appearance: none; -webkit-appearance: none; padding-right: 28px; text-overflow: ellipsis; background: linear-gradient(45deg, transparent 50%, #a3a3a3 50%) right 14px center / 5px 5px no-repeat, linear-gradient(-45deg, transparent 50%, #a3a3a3 50%) right 9px center / 5px 5px no-repeat; background-color: #171717; }
+  ::placeholder { color: #8a8a8a; }
+  .row { display: flex; gap: 6px; align-items: center; }
+  .nav { margin-top: 8px; }
+  .grow { flex: 1; min-width: 0; }
+  .tabs { padding: 10px 12px 0; }
+  .tabs button { background: none; border-color: transparent; color: #a3a3a3; }
+  .tabs button[aria-selected=true] { background: #171717; border-color: #262626; color: #fafafa; }
+  .cut { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .muted { color: #a3a3a3; }
+  .small { font-size: 12px; }
+  .item { margin-top: 14px; }
+  .quote { border-left: 3px solid #ffe066; padding-left: 9px; margin-bottom: 7px; cursor: pointer; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 5; overflow: hidden; overflow-wrap: anywhere; white-space: pre-line; }
+  .sent .quote { border-color: #737373; color: #a3a3a3; }
+  .foot { display: flex; justify-content: space-between; align-items: center; margin-top: 3px; min-height: 22px; }
+  .link { background: none; border: none; padding: 2px 4px; color: #a3a3a3; font-size: 12px; }
+  .page { display: flex; gap: 8px; align-items: flex-start; padding: 8px 0; border-bottom: 1px solid #1c1c1c; }
+  .page input { width: 15px; height: 15px; margin: 3px 0 0; flex: none; accent-color: #fafafa; }
+  .page .open { all: unset; cursor: pointer; flex: 1; min-width: 0; }
+  .page .open:focus-visible { outline: 2px solid #a3a3a3; }
+  .primary { background: #fafafa; color: #0a0a0a; font-weight: 600; padding: 8px; }
+  .primary:hover:not(:disabled) { background: #d9d9d9; }
+  .primary:disabled { background: #171717; }
+  #status:empty { display: none; }
+</style>
+<header>
+  <input id="address" placeholder="Search or enter an address" aria-label="Address" spellcheck="false" autocomplete="off">
+  <div class="row nav">
+    <button id="back" aria-label="Back" title="Back (Alt+Left)">←</button>
+    <button id="forward" aria-label="Forward" title="Forward (Alt+Right)">→</button>
+    <button id="reload">Reload</button>
+    <span class="grow"></span>
+    <button id="external" title="Open this page in your normal browser">Open outside</button>
+  </div>
+</header>
+<div class="row tabs" role="tablist">
+  <button id="tab-page" role="tab">This page</button>
+  <button id="tab-all" role="tab">All notes</button>
+</div>
+<main>
+  <section id="page">
+    <div id="no-page" class="muted">Open a page to start taking notes. Select text on it to highlight it.</div>
+    <div id="has-page">
+      <div id="title" class="cut" style="font-weight:600;margin-bottom:8px"></div>
+      <textarea id="page-note" rows="1" placeholder="Note about this page" aria-label="Note about this page"></textarea>
+      <div id="items"></div>
+      <div id="hint" class="muted small" style="margin-top:14px">Select text on the page to highlight it or add a note. Everything saves as you go.</div>
+    </div>
+  </section>
+  <section id="all" hidden>
+    <div id="pages"></div>
+    <div id="no-pages" class="muted">No notes yet. Pages you highlight or write notes on are listed here.</div>
+  </section>
+</main>
+<footer>
+  <textarea id="message" rows="1" placeholder="What should the agent do with these?" aria-label="Message to the agent"></textarea>
+  <select id="agent" aria-label="Agent"></select>
+  <button id="send" class="primary"></button>
+  <div id="status" class="small muted" role="status"></div>
+</footer>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const post = (t, m = {}) => window.ipc.postMessage(JSON.stringify({ t, ...m }));
+  let state = { url: "", page: null, pages: [], agents: [] };
+  let tab = "page";
+  let sending = false;
+  const picked = new Map(); // page address -> ticked by hand
+  const cards = new Map(); // highlight id -> its elements
+  const drafts = new Map(); // edits not saved yet
+
+  function el(tag, cls, text) {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined) e.textContent = text;
+    return e;
+  }
+  const grow = (t) => {
+    if (CSS.supports("field-sizing", "content")) return;
+    t.style.height = "auto";
+    t.style.height = Math.min(t.scrollHeight + 2, 220) + "px";
+  };
+  // save a note shortly after typing stops; flush() saves at once
+  function edited(key, type, body) {
+    clearTimeout(drafts.get(key)?.timer);
+    const save = () => { drafts.delete(key); post(type, body); };
+    drafts.set(key, { save, timer: setTimeout(save, 300) });
+  }
+  const flush = () => [...drafts.values()].forEach((d) => { clearTimeout(d.timer); d.save(); });
+  function setText(t, value, key) {
+    if (!drafts.has(key) && t.value !== value) t.value = value;
+    grow(t);
+  }
+
+  const chosen = () => state.pages.filter((p) => picked.get(p.url) ?? p.unsent > 0);
+  const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
+
+  function card(id) {
+    const root = el("div", "item");
+    const quote = el("div", "quote");
+    quote.title = "Show on the page";
+    quote.onclick = () => post("show", { id });
+    const note = el("textarea");
+    note.rows = 1;
+    note.placeholder = "Add a note";
+    note.setAttribute("aria-label", "Note on this highlight");
+    const url = state.page.url;
+    note.oninput = () => { grow(note); edited(id, "item-note", { url, id, text: note.value }); };
+    const foot = el("div", "foot");
+    const mark = el("span", "small muted");
+    const del = el("button", "link", "Delete");
+    del.onclick = () => { clearTimeout(drafts.get(id)?.timer); drafts.delete(id); post("delete", { url, id }); };
+    foot.append(mark, del);
+    root.append(quote, note, foot);
+    return { root, quote, note, mark };
+  }
+
+  function render() {
+    if (document.activeElement !== $("address")) $("address").value = state.url;
+    for (const b of ["reload", "external"]) $(b).disabled = !state.url;
+    $("back").disabled = !state.back;
+    $("forward").disabled = !state.forward;
+    $("tab-page").setAttribute("aria-selected", tab === "page");
+    $("tab-all").setAttribute("aria-selected", tab === "all");
+    $("page").hidden = tab !== "page";
+    $("all").hidden = tab !== "all";
+
+    const p = state.page;
+    $("no-page").hidden = !!p;
+    $("has-page").hidden = !p;
+    if (p) {
+      $("title").textContent = p.title || p.url;
+      setText($("page-note"), p.note, "page");
+      const ids = new Set(p.items.map((i) => i.id));
+      for (const [id, c] of cards) if (!ids.has(id)) { c.root.remove(); cards.delete(id); }
+      for (const i of p.items) {
+        let c = cards.get(i.id);
+        if (!c) { cards.set(i.id, (c = card(i.id))); $("items").append(c.root); }
+        c.quote.textContent = i.quote;
+        c.mark.textContent = i.sent ? "Sent" : "";
+        c.root.classList.toggle("sent", i.sent);
+        setText(c.note, i.note, i.id);
+      }
+    }
+
+    $("no-pages").hidden = state.pages.length > 0;
+    $("pages").replaceChildren(...state.pages.map((q) => {
+      const row = el("div", "page");
+      const box = el("input");
+      box.type = "checkbox";
+      box.checked = picked.get(q.url) ?? q.unsent > 0;
+      box.setAttribute("aria-label", "Send notes from " + (q.title || q.url));
+      box.onchange = () => { picked.set(q.url, box.checked); footer(); };
+      const open = el("button", "open");
+      open.append(el("div", "cut", q.title || q.url), el("div", "cut small muted", `${plural(q.count, "note")}${q.unsent ? "" : ", sent"} · ${q.url.replace(/^https?:\/\//, "")}`));
+      open.onclick = () => { tab = "page"; go(q.url); };
+      row.append(box, open);
+      return row;
+    }));
+    footer();
+  }
+
+  function footer() {
+    const sel = $("agent");
+    const keep = sel.value;
+    sel.replaceChildren(...state.agents.map((a) => {
+      const o = el("option", "", a.name);
+      o.value = a.id;
+      return o;
+    }));
+    if (state.agents.some((a) => String(a.id) === keep)) sel.value = keep;
+    sel.hidden = !state.agents.length;
+    const pages = chosen();
+    const n = pages.reduce((s, p) => s + (p.unsent || p.count), 0);
+    const from = pages.length > 1 ? ` from ${pages.length} pages` : "";
+    $("send").disabled = sending || !n || !state.agents.length;
+    $("send").textContent = sending ? "Sending…" : !state.agents.length ? "Start an agent in Jetboost to send" : n ? `Send ${plural(n, "note")}${from}` : "No new notes to send";
+  }
+
+  function go(input) { flush(); post("go", { input }); }
+  $("address").onfocus = () => $("address").select();
+  $("address").onkeydown = (e) => {
+    if (e.key === "Enter" && $("address").value.trim()) { const v = $("address").value; $("address").blur(); go(v); }
+    if (e.key === "Escape") { $("address").value = state.url; $("address").blur(); }
+  };
+  for (const b of ["back", "forward", "reload", "external"]) $(b).onclick = () => { flush(); post(b); };
+  $("tab-page").onclick = () => { tab = "page"; render(); };
+  $("tab-all").onclick = () => { tab = "all"; render(); };
+  $("page-note").oninput = () => { grow($("page-note")); edited("page", "page-note", { url: state.page.url, text: $("page-note").value }); };
+  $("message").oninput = () => grow($("message"));
+  $("send").onclick = () => {
+    flush();
+    sending = true;
+    $("status").textContent = "";
+    footer();
+    post("send", { agent: Number($("agent").value), message: $("message").value, urls: chosen().map((p) => p.url) });
+  };
+  addEventListener("keydown", (e) => {
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && e.key.toLowerCase() === "l") { e.preventDefault(); $("address").focus(); }
+    if (mod && e.shiftKey && e.key.toLowerCase() === "h") { e.preventDefault(); post("highlight"); }
+  });
+
+  // called by the host
+  window.ui = {
+    state(s) {
+      if (s.page?.url !== state.page?.url) { flush(); $("items").replaceChildren(); cards.clear(); }
+      state = s;
+      render();
+    },
+    status(text) { $("status").textContent = text; },
+    sent(ok, text) {
+      sending = false;
+      if (ok) { $("message").value = ""; grow($("message")); picked.clear(); }
+      $("status").textContent = text;
+      footer();
+    },
+    address() { $("address").focus(); },
+    note(id) { tab = "page"; render(); const c = cards.get(id); if (c) { c.root.scrollIntoView({ block: "nearest" }); c.note.focus(); } },
+    added(id) { tab = "page"; render(); cards.get(id)?.root.scrollIntoView({ block: "nearest" }); },
+  };
+  post("ready");
+</script>
+</html>

@@ -124,6 +124,8 @@ pub fn draw(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
         tour(app, ctx, actions);
     } else if app.update_offer.is_some() {
         update_prompt(app, ctx, actions);
+    } else if app.restart_offer == Some(true) {
+        restart_prompt(ctx, actions);
     } else {
         star_prompt(app, ctx, actions);
     }
@@ -180,6 +182,12 @@ fn sidebar(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     anchor(ui, "board", board_nav.rect);
     if board_nav.on_hover_text("Agents side by side, from any project (Ctrl/Cmd+Shift+B)").clicked() {
         actions.push(Action::Show(View::Board));
+    }
+    let browser_dot = if app.browser.is_some() { Dot::Idle } else { Dot::Off };
+    let browser_nav = nav_item(ui, false, Some(browser_dot), "Browser", "");
+    anchor(ui, "browser", browser_nav.rect);
+    if browser_nav.on_hover_text("Read the web, highlight and take notes, then send them to an agent (Ctrl/Cmd+Shift+O)").clicked() {
+        actions.push(Action::Browse(String::new()));
     }
 
     ui.add_space(10.0);
@@ -1264,6 +1272,25 @@ fn update_prompt(app: &App, ctx: &egui::Context, actions: &mut Vec<Action>) {
     });
 }
 
+/// After a package manager has updated Jetboost underneath us.
+fn restart_prompt(ctx: &egui::Context, actions: &mut Vec<Action>) {
+    egui::Window::new("restart").title_bar(false).collapsible(false).resizable(false).anchor(egui::Align2::RIGHT_BOTTOM, [-18.0, -18.0]).show(ctx, |ui| {
+        ui.set_max_width(320.0);
+        ui.label(RichText::new("A new version of Jetboost is installed").strong().color(FG));
+        ui.add_space(2.0);
+        ui.label(RichText::new("Restart to use it. Everything in your terminals keeps running.").color(MUTED));
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if ui.add(primary("Restart")).clicked() {
+                actions.push(Action::Restart(true));
+            }
+            if ui.button("Later").clicked() {
+                actions.push(Action::Restart(false));
+            }
+        });
+    });
+}
+
 fn star_prompt(app: &App, ctx: &egui::Context, actions: &mut Vec<Action>) {
     if !app.ask_star {
         return;
@@ -1319,6 +1346,11 @@ const TOUR: &[(&str, &str, &str)] = &[
         "board",
         "Board",
         "Pin agents from any project to the board to watch them side by side.",
+    ),
+    (
+        "browser",
+        "Browser",
+        "Open web pages, highlight passages and take notes as you read. Notes are saved per page, and you can send them to any of your agents.",
     ),
     (
         "head",

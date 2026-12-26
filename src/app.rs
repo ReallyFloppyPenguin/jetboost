@@ -1,6 +1,7 @@
 //! App state and behaviour: agents, attention, notifications, pausing/resuming, sessions,
 //! and the `jetboost ctl` commands. Drawing lives in views.rs.
 
+use crate::browser::{self, Browser};
 use crate::config::{shell_quote, Config, RepoCfg};
 use crate::git::{self, FileChange, GitMsg, Worktree};
 use crate::github::{self, GhRepo};
@@ -90,6 +91,10 @@ pub enum Action {
     Star(bool),
     Update(UpdateChoice),
     Pick(PickTarget),
+    /// Open the browser, at an address unless it's empty.
+    Browse(String),
+    /// Restart into the version a package manager installed, or not now.
+    Restart(bool),
 }
 
 pub struct App {
@@ -143,6 +148,17 @@ pub struct App {
     pub update_offer: Option<update::Release>,
     pub updating: bool,
     last_update_check: Option<u64>,
+    /// the program to switch to as soon as nothing is in the middle of something
+    restart_into: Option<PathBuf>,
+    /// a package manager has installed a new version (Some(false) = the user said not now)
+    pub restart_offer: Option<bool>,
+    /// Windows: an installer to run once Jetboost is closed
+    setup_on_exit: Option<PathBuf>,
+
+    /// the note-taking browser, while its window is open
+    pub browser: Option<Browser>,
+    /// lines to type to agents as soon as they can take them
+    outbox: Vec<(u64, String)>,
 
     waiters: Vec<(Sender<String>, u64)>,
     /// attention events nobody has `ctl wait`ed for yet (oldest first)
@@ -202,6 +218,11 @@ impl App {
             update_offer: None,
             updating: false,
             last_update_check: None,
+            restart_into: None,
+            restart_offer: None,
+            setup_on_exit: None,
+            browser: None,
+            outbox: vec![],
             waiters: vec![],
             unreported: Default::default(),
             pause_checking: HashSet::new(),
@@ -209,7 +230,11 @@ impl App {
         };
 
         // last session's agents come back paused; they reopen when their worktree is opened
-        let session = Session::load();
+        let mut session = Session::load();
+        if let Some(h) = crate::handover::take() {
+            session.agents.clear();
+            app.adopt(h, &ctx);
+        }
         for a in session.agents {
             // sessions from before 0.1.5 also saved plain shells; those don't come back as agents
             if !a.preset.as_deref().and_then(|n| app.cfg.agent(n)).is_some_and(|p| !p.command.trim().is_empty()) {
@@ -630,15 +655,46 @@ impl App {
                 GitMsg::Updated(r) => {
                     self.updating = false;
                     match r {
-                        Ok(update::Outcome::Restart) => {
-                            self.save_session();
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        Ok(update::Outcome::Restart(exe)) if cfg!(unix) => self.restart_into = Some(exe),
+                        Ok(update::Outcome::Restart(exe)) => {
+                            if self.anything_running() {
+                                self.update_offer = None;
+                                self.toast("Updated. The new version starts the next time you open Jetboost", false);
+                            } else {
+                                match update::launch(&exe) {
+                                    Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                                    Err(e) => self.toast(format!("Updated, but couldn't restart: {e}"), true),
+                                }
+                            }
+                        }
+                        Ok(update::Outcome::Setup { installer, exe }) => {
+                            if self.anything_running() {
+                                self.update_offer = None;
+                                self.setup_on_exit = Some(installer);
+                                self.toast("The update installs when you close Jetboost, so nothing you have running is stopped", false);
+                            } else {
+                                match update::run_setup(&installer, Some(&exe)) {
+                                    Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                                    Err(e) => self.toast(format!("Update failed: {e}"), true),
+                                }
+                            }
                         }
                         Ok(update::Outcome::HandedOff(msg)) => {
                             self.update_offer = None;
                             self.toast(msg, false);
                         }
                         Err(e) => self.toast(format!("Update failed: {e}"), true),
+                    }
+                }
+                GitMsg::Browser(browser::Event::Send { agent, text }) => {
+                    let r = self.send_notes(ctx, agent, &text);
+                    if let Some(b) = &mut self.browser {
+                        b.sent(r);
+                    }
+                }
+                GitMsg::Browser(browser::Event::Closed) => {
+                    if let Some(p) = self.browser.take().and_then(Browser::problem) {
+                        self.toast(p, true);
                     }
                 }
                 GitMsg::Info(m) => self.toast(m, false),
@@ -651,6 +707,154 @@ impl App {
         if !actions_after.is_empty() {
             self.apply(ctx, actions_after);
         }
+    }
+
+    // ---- restarting ------------------------------------------------------------------------
+
+    /// Is there anything a plain restart would stop?
+    fn anything_running(&self) -> bool {
+        self.browser.is_some() || self.terms.iter().any(|t| !t.is_exited())
+    }
+
+    /// Take over from the Jetboost this one replaced.
+    #[cfg_attr(not(unix), allow(unused_variables))]
+    fn adopt(&mut self, h: crate::handover::State, ctx: &egui::Context) {
+        #[cfg(unix)]
+        {
+            self.next_id = h.next_id.max(1);
+            self.pinned = h.pinned;
+            self.active = h.active.into_iter().collect();
+            self.head_id = h.head_id;
+            self.outbox = h.outbox;
+            self.unreported = h.unreported.into();
+            self.paused = h.paused.into_iter().map(|p| Paused { id: p.id, wt: p.wt, preset: p.preset, title: p.title }).collect();
+            for t in h.terms {
+                let (id, wt, preset, title, agent) = (t.id, t.wt.clone(), t.preset.clone(), t.title.clone(), t.kind == "agent");
+                match Terminal::adopt(t, self.cfg.scrollback, ctx.clone()) {
+                    Ok(t) => {
+                        self.grid = t.grid();
+                        self.terms.push(t);
+                    }
+                    // couldn't be kept: an agent can still pick up its conversation
+                    Err(_) if agent => self.paused.push(Paused { id, wt, preset, title }),
+                    Err(_) => {}
+                }
+            }
+            if self.head_id.is_some_and(|id| !self.terms.iter().any(|t| t.id == id)) {
+                self.head_id = None;
+            }
+            self.browser = h.browser.and_then(|b| Browser::adopt(b, self.tx.clone(), ctx.clone()));
+        }
+    }
+
+    /// Switch to another copy of Jetboost, keeping every terminal and the browser open.
+    /// Only returns if that didn't work.
+    #[cfg(unix)]
+    fn hand_over(&mut self, exe: &Path) -> String {
+        self.save_session();
+        // `ctl wait` calls can't move over: let them ask again
+        if !self.waiters.is_empty() {
+            for (w, _) in self.waiters.drain(..) {
+                let _ = w.send("timeout".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let Some(held) = self.terms.iter().map(Terminal::hold).collect::<Option<Vec<_>>>() else {
+            return "a terminal is too busy right now".into();
+        };
+        let Some(terms) = self.terms.iter().map(Terminal::state).collect::<Option<Vec<_>>>() else {
+            return "a terminal can't be kept open".into();
+        };
+        let state = crate::handover::State {
+            terms,
+            paused: self
+                .paused
+                .iter()
+                .map(|p| crate::handover::PausedState { id: p.id, wt: p.wt.clone(), preset: p.preset.clone(), title: p.title.clone() })
+                .collect(),
+            pinned: self.pinned.clone(),
+            active: self.active.iter().map(|(w, id)| (w.clone(), *id)).collect(),
+            selected: self.selected.clone(),
+            head_id: self.head_id,
+            next_id: self.next_id,
+            outbox: self.outbox.clone(),
+            unreported: self.unreported.iter().cloned().collect(),
+            browser: self.browser.as_ref().map(Browser::state),
+        };
+        let error = crate::handover::replace_with(exe, &state);
+        drop(held);
+        error
+    }
+
+    /// Restart once no clone is running and no line is half typed.
+    fn restart_when_ready(&mut self) {
+        #[cfg(unix)]
+        if self.cloning.is_empty() && !crate::term::typing() {
+            if let Some(exe) = self.restart_into.take() {
+                let e = self.hand_over(&exe);
+                self.update_offer = None;
+                self.toast(format!("Couldn't restart Jetboost: {e}. Nothing was stopped"), true);
+            }
+        }
+    }
+
+    // ---- browser ---------------------------------------------------------------------------
+
+    pub fn browse(&mut self, ctx: &egui::Context, url: &str) -> Result<(), String> {
+        match &mut self.browser {
+            Some(b) => b.open(url),
+            None => self.browser = Some(Browser::start(url, self.tx.clone(), ctx.clone())?),
+        }
+        Ok(())
+    }
+
+    /// Agents notes can be sent to: the one in front first, then the rest, then the head agent.
+    fn note_agents(&self) -> Vec<(u64, String)> {
+        let front = self.selected.as_ref().and_then(|(_, w)| self.active.get(w)).copied();
+        let mut out: Vec<(u64, String)> = self
+            .terms
+            .iter()
+            .filter(|t| t.kind == Kind::Agent && !t.is_exited())
+            .map(|t| (t.id, &t.title, &t.wt))
+            .chain(self.paused.iter().map(|p| (p.id, &p.title, &p.wt)))
+            .map(|(id, title, wt)| {
+                let (project, branch) = self.label_for(wt);
+                (id, if branch.is_empty() { format!("{title} · {project}") } else { format!("{title} · {project} · {branch}") })
+            })
+            .collect();
+        out.sort_by_key(|(id, _)| (Some(*id) != front, *id));
+        out.extend(self.terms.iter().filter(|t| t.kind == Kind::Head && !t.is_exited()).map(|t| (t.id, t.title.clone())));
+        out
+    }
+
+    /// Hand notes to an agent, reopening it if it's paused. Returns what to tell the user.
+    fn send_notes(&mut self, ctx: &egui::Context, id: u64, text: &str) -> Result<String, String> {
+        let gone = || "That agent isn't open any more. Pick another one".to_string();
+        let find = |app: &Self| app.terms.iter().find(|t| t.id == id && !t.is_exited()).map(|t| (t.wt.clone(), t.title.clone()));
+        let paused = self.paused.iter().find(|p| p.id == id).map(|p| (p.wt.clone(), p.title.clone()));
+        let (wt, title) = find(self).or(paused).ok_or_else(gone)?;
+        let line = browser::write_notes(&wt, text)?;
+        if self.paused.iter().any(|p| p.id == id) && !self.resume(ctx, id) {
+            return Err(gone());
+        }
+        self.outbox.push((id, line));
+        let asking = self.terms.iter().any(|t| t.id == id && t.at_menu());
+        Ok(if asking { format!("{title} is asking you something. It gets your notes once you answer") } else { format!("Sent to {title}") })
+    }
+
+    /// Type waiting lines to agents that are ready: started up, and not showing a question that the
+    /// text would answer.
+    fn deliver(&mut self) {
+        let mut rest = vec![];
+        for (id, line) in std::mem::take(&mut self.outbox) {
+            match self.terms.iter_mut().find(|t| t.id == id && !t.is_exited()) {
+                Some(t) if t.accepts_input() && !t.at_menu() => t.send_line(&line),
+                Some(_) => rest.push((id, line)),
+                None if self.paused.iter().any(|p| p.id == id) => rest.push((id, line)),
+                None => {}
+            }
+        }
+        self.outbox = rest;
     }
 
     fn pause_after_ms(&self) -> u64 {
@@ -931,6 +1135,17 @@ impl App {
                         self.cfg.save();
                     }
                 }
+                Action::Restart(now) => {
+                    self.restart_offer = Some(false);
+                    if now {
+                        self.restart_into = update::program();
+                    }
+                }
+                Action::Browse(url) => {
+                    if let Err(e) = self.browse(ctx, &url) {
+                        self.toast(e, true);
+                    }
+                }
                 Action::Star(yes) => {
                     self.ask_star = false;
                     self.cfg.star_asked = true;
@@ -1050,6 +1265,15 @@ impl App {
                 });
                 None
             }
+            "browse" => Some(match self.browse(ctx, &a.join(" ")) {
+                Ok(()) => "ok".into(),
+                Err(e) => format!("error: {e}"),
+            }),
+            "restart" if cfg!(unix) => {
+                self.restart_into = update::program();
+                Some("restarting".into())
+            }
+            "restart" => Some("error: not on Windows, where it would stop everything running".into()),
             "notify" => {
                 notify::send("Jetboost", &a.join(" "));
                 Some("ok".into())
@@ -1118,6 +1342,14 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(installer) = self.setup_on_exit.take() {
+            if let Err(e) = update::run_setup(&installer, None) {
+                notify::send("Jetboost", &format!("Update failed: {e}"));
+            }
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_msgs(ctx);
         while let Ok(req) = self.ctl_rx.try_recv() {
@@ -1126,6 +1358,9 @@ impl eframe::App for App {
         let now = now_ms();
         if now.saturating_sub(self.last_list) > 15_000 {
             self.refresh_all(ctx);
+            if self.restart_offer.is_none() && update::replaced() {
+                self.restart_offer = Some(true);
+            }
         }
         // the watcher thread keeps the selected worktree's status fresh; fetch at once on a new selection
         let sel = if self.view == View::Worktree { self.selected.as_ref().map(|s| s.1.clone()) } else { None };
@@ -1142,6 +1377,14 @@ impl eframe::App for App {
         self.window_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         self.track_attention(ctx);
         self.auto_pause();
+        self.deliver();
+        self.restart_when_ready();
+        if self.browser.is_some() {
+            let agents = self.note_agents();
+            if let Some(b) = &mut self.browser {
+                b.agents(&agents);
+            }
+        }
         // look for a new release at startup, then every 6 hours
         if self.cfg.check_updates && self.last_update_check.is_none_or(|t| now_ms().saturating_sub(t) > 6 * 3600 * 1000) {
             self.last_update_check = Some(now_ms());
@@ -1164,10 +1407,13 @@ impl eframe::App for App {
 
         // global shortcuts (Ctrl+Shift on Linux/Windows, Cmd+Shift on macOS)
         let m = Modifiers::COMMAND | Modifiers::SHIFT;
-        let (sc_t, sc_w, sc_n, sc_d, sc_b) = ctx.input_mut(|i| {
-            (i.consume_key(m, Key::T), i.consume_key(m, Key::W), i.consume_key(m, Key::N), i.consume_key(m, Key::D), i.consume_key(m, Key::B))
+        let (sc_o, sc_t, sc_w, sc_n, sc_d, sc_b) = ctx.input_mut(|i| {
+            (i.consume_key(m, Key::O), i.consume_key(m, Key::T), i.consume_key(m, Key::W), i.consume_key(m, Key::N), i.consume_key(m, Key::D), i.consume_key(m, Key::B))
         });
         let mut actions = Vec::new();
+        if sc_o {
+            actions.push(Action::Browse(String::new()));
+        }
         if sc_b {
             actions.push(Action::Show(if self.view == View::Board { View::Worktree } else { View::Board }));
         }
@@ -1194,14 +1440,14 @@ impl eframe::App for App {
         let any_working = self.terms.iter().any(|t| t.status() == Status::Working);
         // Output already triggers repaints. While an agent works we need one more frame to notice it
         // went idle; otherwise only a slow fallback (refreshes, ctl wait timeouts, pause scans).
-        ctx.request_repaint_after(std::time::Duration::from_millis(if any_working { 600 } else { 10_000 }));
+        ctx.request_repaint_after(std::time::Duration::from_millis(if any_working || !self.outbox.is_empty() || self.restart_into.is_some() { 600 } else { 10_000 }));
     }
 }
 
 /// Every terminal can reach `jetboost ctl` (the head agent relies on it).
 fn ctl_env() -> Vec<(String, String)> {
     let mut env = vec![];
-    if let Ok(exe) = std::env::current_exe() {
+    if let Some(exe) = update::exe() {
         if let Some(dir) = exe.parent() {
             let sep = if cfg!(windows) { ";" } else { ":" };
             let path = std::env::var("PATH").unwrap_or_default();

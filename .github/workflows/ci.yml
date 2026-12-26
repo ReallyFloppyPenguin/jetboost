@@ -19,12 +19,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Linux libraries
         if: runner.os == 'Linux'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq libxkbcommon-dev libwayland-dev libx11-dev libgl1-mesa-dev
-      - run: cargo build --locked
-      - run: cargo test --locked
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libxkbcommon-dev libwayland-dev libx11-dev libgl1-mesa-dev libwebkit2gtk-4.1-dev
+      - run: cargo build --locked --workspace
+      - run: cargo test --locked --workspace
       - name: Command line works
         shell: bash
         run: |
           B=target/debug/jetboost
           $B --version | grep -q "^jetboost "
           $B ctl help | grep -q "usage: jetboost ctl"
+          target/debug/jetboost-browser --version | grep -q "^jetboost-browser "

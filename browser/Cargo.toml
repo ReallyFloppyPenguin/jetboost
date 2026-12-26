@@ -1,0 +1,25 @@
+[package]
+name = "jetboost-browser"
+version.workspace = true
+edition = "2021"
+description = "Jetboost's note-taking browser: a thin window around the system's own web engine"
+license = "MIT"
+repository = "https://github.com/ReallyFloppyPenguin/jetboost"
+publish = false
+
+[dependencies]
+# The system's web view (WebKitGTK, WKWebView, WebView2): nothing is bundled
+wry = "0.58"
+tao = "0.38"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"
+
+# Cmd+C / Cmd+V only work on macOS when the app has an Edit menu
+[target.'cfg(target_os = "macos")'.dependencies]
+muda = { version = "0.22", default-features = false }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

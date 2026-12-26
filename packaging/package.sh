@@ -4,6 +4,7 @@
 #   macOS:   Jetboost-<v>-macos-universal.dmg, Jetboost-<v>-macos-universal.zip  (Apple silicon + Intel)
 #   Windows: Jetboost-<v>-windows-x64-setup.exe, Jetboost-<v>-windows-x64.zip
 # Used by .github/workflows/release.yml; runs locally too.
+# Linux needs libwebkit2gtk-4.1-dev, for the browser.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -15,19 +16,21 @@ echo "Packaging Jetboost $V for ${RUNNER_OS:-$(uname -s)}"
 
 case "$(uname -s)" in
 Linux)
-  cargo build --release --locked
+  cargo build --release --locked --workspace
   B=target/release/jetboost
+  W=target/release/jetboost-browser
 
   # plain archive
   d=$work/jetboost-$V
   mkdir -p "$d"
-  cp $B README.md LICENSE $P/jetboost.desktop "$d/"
+  cp $B $W README.md LICENSE $P/jetboost.desktop "$d/"
   cp $P/icon-256.png "$d/jetboost.png"
   tar -C "$work" -czf dist/Jetboost-$V-linux-x64.tar.gz jetboost-$V
 
   # .deb
   r=$work/deb
   install -Dm755 $B $r/usr/bin/jetboost
+  install -Dm755 $W $r/usr/bin/jetboost-browser
   install -Dm644 $P/jetboost.desktop $r/usr/share/applications/io.github.reallyfloppypenguin.jetboost.desktop
   install -Dm644 $P/icon-256.png $r/usr/share/icons/hicolor/256x256/apps/jetboost.png
   install -Dm644 $P/icon.png $r/usr/share/icons/hicolor/1024x1024/apps/jetboost.png
@@ -40,9 +43,9 @@ Section: devel
 Priority: optional
 Architecture: amd64
 Depends: libc6 (>= 2.35), git, libgl1, libxkbcommon0, libxkbcommon-x11-0
-Recommends: libxcursor1, libxrandr2, libxi6, libwayland-client0
+Recommends: libwebkit2gtk-4.1-0, libxcursor1, libxrandr2, libxi6, libwayland-client0
 Suggests: gh
-Installed-Size: $(du -k $B | cut -f1)
+Installed-Size: $(du -kc $B $W | tail -1 | cut -f1)
 Maintainer: ReallyFloppyPenguin <72353581+ReallyFloppyPenguin@users.noreply.github.com>
 Homepage: https://github.com/ReallyFloppyPenguin/jetboost
 Description: Agent Development Environment for AI coding agents
@@ -55,6 +58,7 @@ EOF
   # AppImage
   a=$work/AppDir
   install -Dm755 $B $a/usr/bin/jetboost
+  install -Dm755 $W $a/usr/bin/jetboost-browser
   cp $P/jetboost.desktop $a/jetboost.desktop
   cp $P/icon-256.png $a/jetboost.png
   cp $P/icon-256.png $a/.DirIcon
@@ -69,12 +73,13 @@ EOF
 Darwin)
   rustup target add aarch64-apple-darwin x86_64-apple-darwin >/dev/null
   export MACOSX_DEPLOYMENT_TARGET=11.0
-  cargo build --release --locked --target aarch64-apple-darwin
-  cargo build --release --locked --target x86_64-apple-darwin
+  cargo build --release --locked --workspace --target aarch64-apple-darwin
+  cargo build --release --locked --workspace --target x86_64-apple-darwin
   app=$work/Jetboost.app
   mkdir -p $app/Contents/MacOS $app/Contents/Resources
-  lipo -create -output $app/Contents/MacOS/jetboost \
-    target/aarch64-apple-darwin/release/jetboost target/x86_64-apple-darwin/release/jetboost
+  for b in jetboost jetboost-browser; do
+    lipo -create -output $app/Contents/MacOS/$b target/aarch64-apple-darwin/release/$b target/x86_64-apple-darwin/release/$b
+  done
   sed "s/@VERSION@/$V/g" $P/Info.plist > $app/Contents/Info.plist
 
   set=$work/jetboost.iconset
@@ -97,16 +102,17 @@ Darwin)
   ;;
 
 MINGW* | MSYS* | CYGWIN*)
-  cargo build --release --locked
+  cargo build --release --locked --workspace
   B=target/release/jetboost.exe
+  W=target/release/jetboost-browser.exe
 
   d=$work/Jetboost-$V
   mkdir -p "$d"
-  cp $B README.md LICENSE "$d/"
+  cp $B $W README.md LICENSE "$d/"
   (cd "$work" && 7z a -tzip -bso0 "$OLDPWD/dist/Jetboost-$V-windows-x64.zip" "Jetboost-$V")
 
   iscc=$(command -v iscc || echo "/c/Program Files (x86)/Inno Setup 6/ISCC.exe")
-  "$iscc" //Q //DAppVersion=$V "//DSourceExe=$(cygpath -w "$PWD/$B")" "//DOutDir=$(cygpath -w "$PWD/dist")" $P/jetboost.iss
+  "$iscc" //Q //DAppVersion=$V "//DSourceExe=$(cygpath -w "$PWD/$B")" "//DBrowserExe=$(cygpath -w "$PWD/$W")" "//DOutDir=$(cygpath -w "$PWD/dist")" $P/jetboost.iss
   ;;
 esac
 

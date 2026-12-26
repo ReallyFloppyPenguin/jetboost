@@ -1,5 +1,5 @@
 ; Inno Setup script for the Windows installer. Built by packaging/package.sh:
-;   iscc /DAppVersion=0.1.0 /DSourceExe=path\to\jetboost.exe /DOutDir=dist packaging\jetboost.iss
+;   iscc /DAppVersion=0.1.0 /DSourceExe=path\to\jetboost.exe /DBrowserExe=path\to\jetboost-browser.exe /DOutDir=dist packaging\jetboost.iss
 #define AppName "Jetboost"
 
 [Setup]
@@ -31,6 +31,7 @@ Name: "addtopath"; Description: "Add jetboost to PATH (to run ""jetboost ."" fro
 
 [Files]
 Source: "{#SourceExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BrowserExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 

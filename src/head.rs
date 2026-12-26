@@ -58,7 +58,7 @@ pub fn home() -> PathBuf {
 pub fn prepare(projects_dir: &Path) -> PathBuf {
     let dir = home();
     let _ = std::fs::create_dir_all(&dir);
-    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "jetboost".into());
+    let exe = crate::update::exe().map(|p| p.display().to_string()).unwrap_or_else(|| "jetboost".into());
     let text = INSTRUCTIONS.replace("{exe}", &exe).replace("{projects}", &projects_dir.display().to_string());
     for name in ["CLAUDE.md", "AGENTS.md", "GEMINI.md"] {
         let _ = std::fs::write(dir.join(name), &text);
@@ -91,6 +91,8 @@ jetboost ctl wait [seconds]                  # block until an agent finishes or 
 jetboost ctl new-project <name>              # create an empty git project in the projects folder
 jetboost ctl clone <owner/repo>              # clone one of the user's GitHub repos (uses gh)
 jetboost ctl repos                           # list the user's GitHub repos (uses gh)
+jetboost ctl browse [address]                # open the user's note-taking browser, at a page if given
+jetboost ctl restart                         # restart Jetboost; terminals keep running (not on Windows)
 jetboost ctl notify <text>                   # show the user a desktop notification
 ```
 

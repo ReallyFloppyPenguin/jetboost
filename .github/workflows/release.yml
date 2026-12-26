@@ -29,7 +29,7 @@ jobs:
         shell: bash
         run: |
           case "$RUNNER_OS" in
-            Linux)   sudo apt-get update -qq && sudo apt-get install -y -qq libxkbcommon-dev libwayland-dev libx11-dev libgl1-mesa-dev dpkg-dev file xvfb libgl1-mesa-dri libxkbcommon-x11-0 ;;
+            Linux)   sudo apt-get update -qq && sudo apt-get install -y -qq libxkbcommon-dev libwayland-dev libx11-dev libgl1-mesa-dev libwebkit2gtk-4.1-dev dpkg-dev file xvfb libgl1-mesa-dri libxkbcommon-x11-0 ;;
             Windows) command -v iscc || test -f "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" || choco install innosetup -y --no-progress ;;
           esac
       - name: Build and package
@@ -50,6 +50,7 @@ jobs:
               APPIMAGE_EXTRACT_AND_RUN=1 check "$A"
               sudo apt-get install -y -qq ./dist/jetboost_*.deb
               check jetboost
+              jetboost-browser --version | grep -q "^jetboost-browser ${{ steps.package.outputs.version }}"
               test -f /usr/share/applications/io.github.reallyfloppypenguin.jetboost.desktop
               # the window opens and stays up (timeout's 124 = still running when killed)
               set +e; xvfb-run -a timeout 10 jetboost; code=$?; set -e
@@ -57,10 +58,12 @@ jobs:
             Windows)
               S=$(ls dist/*-setup.exe)
               timeout 600 "$S" //VERYSILENT //SUPPRESSMSGBOXES //NORESTART //CURRENTUSER
-              check "$LOCALAPPDATA/Programs/Jetboost/jetboost.exe" ;;
+              check "$LOCALAPPDATA/Programs/Jetboost/jetboost.exe"
+              test -f "$LOCALAPPDATA/Programs/Jetboost/jetboost-browser.exe" ;;
             macOS)
               D=$(ls dist/*.dmg); hdiutil attach "$D" -mountpoint /tmp/jdmg -nobrowse -quiet
               check /tmp/jdmg/Jetboost.app/Contents/MacOS/jetboost
+              /tmp/jdmg/Jetboost.app/Contents/MacOS/jetboost-browser --version | grep -q "^jetboost-browser "
               lipo -archs /tmp/jdmg/Jetboost.app/Contents/MacOS/jetboost | grep -q "x86_64 arm64"
               codesign --verify /tmp/jdmg/Jetboost.app
               hdiutil detach /tmp/jdmg -quiet ;;
