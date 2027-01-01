@@ -10,6 +10,9 @@ pub struct SavedAgent {
     /// preset name; None = plain shell
     pub preset: Option<String>,
     pub title: String,
+    /// the chat it was in, if known (see `resume`)
+    #[serde(default)]
+    pub chat: Option<String>,
     #[serde(default)]
     pub pinned: bool,
 }

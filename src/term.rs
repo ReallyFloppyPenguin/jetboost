@@ -40,6 +40,8 @@ pub struct Terminal {
     pub kind: Kind,
     /// the command line the agent was started with (used to tell its own helpers from jobs)
     pub command: Option<String>,
+    /// the chat the agent is in, if known (see `resume`)
+    pub chat: Option<String>,
     notice: Arc<Mutex<Option<String>>>,
     run_start: u64,
     parser: Arc<Mutex<Parser>>,
@@ -245,6 +247,7 @@ impl Terminal {
         };
         let pty = Pty::Adopted { master, pid: t.pid };
         let mut term = Self::start(spec, pty, reader, Box::new(writer), &t.screen, ctx)?;
+        term.chat = t.chat;
         term.asking = t.asking;
         term.attention = t.attention.map(|input| if input { Attention::NeedsInput } else { Attention::Done });
         Ok(term)
@@ -270,6 +273,7 @@ impl Terminal {
             id: self.id,
             wt: self.wt.clone(),
             title: self.title.clone(),
+            chat: self.chat.clone(),
             preset: self.preset.clone(),
             kind: match self.kind {
                 Kind::Agent => "agent",
@@ -349,6 +353,7 @@ impl Terminal {
             preset: spec.preset,
             kind: spec.kind,
             command: spec.command,
+            chat: None,
             notice,
             run_start: 0,
             parser,

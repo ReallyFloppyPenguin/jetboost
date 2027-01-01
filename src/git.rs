@@ -32,6 +32,8 @@ pub enum GitMsg {
     Repos(Result<Vec<crate::github::GhRepo>, String>),
     Harnesses(Vec<String>),
     PauseCheck { id: u64, busy: bool },
+    /// which chat each agent is in: (agent, chat)
+    Chats(Vec<(u64, String)>),
     AskStar,
     Browser(crate::browser::Event),
     Picked { target: crate::app::PickTarget, result: Result<Option<PathBuf>, String> },

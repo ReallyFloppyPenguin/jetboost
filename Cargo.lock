@@ -1856,7 +1856,7 @@ dependencies = [
 
 [[package]]
 name = "jetboost"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "dirs 5.0.1",
  "eframe",
@@ -1870,7 +1870,7 @@ dependencies = [
 
 [[package]]
 name = "jetboost-browser"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "gtk",
  "muda",

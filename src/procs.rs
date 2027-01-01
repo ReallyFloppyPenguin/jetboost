@@ -9,11 +9,11 @@
 use std::collections::{HashMap, HashSet};
 use std::process::Command;
 
-struct Proc {
-    pid: u32,
-    ppid: u32,
-    tty: String,
-    args: String,
+pub struct Proc {
+    pub pid: u32,
+    pub ppid: u32,
+    pub tty: String,
+    pub args: String,
 }
 
 /// `root`: the shell's pid. `agent_cmd`: the command the agent was started with.
@@ -69,7 +69,7 @@ fn mark_subtree(pid: u32, children: &HashMap<u32, Vec<&Proc>>, out: &mut HashSet
     }
 }
 
-fn process_table() -> Option<Vec<Proc>> {
+pub fn process_table() -> Option<Vec<Proc>> {
     let out = if cfg!(windows) {
         let mut c = Command::new("powershell");
         c.args([

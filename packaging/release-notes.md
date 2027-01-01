@@ -9,10 +9,12 @@ Download the file for your computer.
 
 The `.zip` and `.tar.gz` files hold the same app, unpacked, if you'd rather not install it. `SHA256SUMS.txt` lists every file's checksum.
 
-**New in 0.1.7**
-- A built-in browser: open sites, highlight text, take notes, and send them to an agent. Open it from the sidebar or with Ctrl/Cmd+Shift+O.
-- Updates no longer stop what's running. On Linux and macOS, Jetboost restarts in place; on Windows, the update waits until you close Jetboost.
-- **Updating from 0.1.6 or older stops running terminals one last time**, because the old version carries out that update. If you use the `.zip` or `.tar.gz`, download this version again by hand to get the browser.
+**New in 0.1.8**
+- Claude Code agents that share a worktree each reopen their own chat. Before, they could all come back as copies of the newest one. No chats were lost: type `/resume` in an agent to get a missing one back.
+- The first time you open a project after updating, agents that were already paused and share a worktree may ask which chat to open.
+- Several Codex agents in one worktree now ask which chat to open, instead of all opening the newest.
+
+**Updating from 0.1.6 or older** stops running terminals one last time, because the old version carries out that update. If you use the `.zip` or `.tar.gz`, download this version by hand to get the browser.
 
 **First-run notes**
 - The builds aren't signed yet. Windows SmartScreen may say "unrecognized app": click *More info → Run anyway*. On macOS, right-click → Open, or run `xattr -dr com.apple.quarantine /Applications/Jetboost.app`.

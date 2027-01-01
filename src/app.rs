@@ -5,6 +5,7 @@ use crate::browser::{self, Browser};
 use crate::config::{shell_quote, Config, RepoCfg};
 use crate::git::{self, FileChange, GitMsg, Worktree};
 use crate::github::{self, GhRepo};
+use crate::resume::{self, Which};
 use crate::session::{SavedAgent, Session};
 use crate::term::{now_ms, Attention, Kind, SpawnSpec, Status, Terminal};
 use crate::{ctl, head, notify, procs, update, views};
@@ -29,6 +30,8 @@ pub struct Paused {
     pub wt: PathBuf,
     pub preset: Option<String>,
     pub title: String,
+    /// the chat to reopen, if known
+    pub chat: Option<String>,
 }
 
 pub struct NewWt {
@@ -165,6 +168,8 @@ pub struct App {
     unreported: std::collections::VecDeque<String>,
     pause_checking: HashSet<u64>,
     last_pause_scan: u64,
+    chats: Arc<Mutex<resume::Watch>>,
+    last_chat_scan: u64,
 }
 
 impl App {
@@ -227,6 +232,8 @@ impl App {
             unreported: Default::default(),
             pause_checking: HashSet::new(),
             last_pause_scan: 0,
+            chats: Default::default(),
+            last_chat_scan: 0,
         };
 
         // last session's agents come back paused; they reopen when their worktree is opened
@@ -245,7 +252,7 @@ impl App {
                 app.pinned.push(id);
             }
             app.active.insert(a.wt.clone(), id);
-            app.paused.push(Paused { id, wt: a.wt, preset: a.preset, title: a.title });
+            app.paused.push(Paused { id, wt: a.wt, preset: a.preset, title: a.title, chat: a.chat });
         }
         let mut selected = session.selected.filter(|(r, _)| app.cfg.repos.iter().any(|x| x.path == *r));
 
@@ -316,22 +323,25 @@ impl App {
 
     // ---- agents ----------------------------------------------------------------------------
 
-    /// Start a terminal. `resume` uses the preset's resume command; `reuse` keeps an id/title
-    /// (when reopening a paused agent).
+    /// Start a terminal. `paused`: reopen this agent, in the chat it was in.
     pub fn spawn_term(
         &mut self,
         ctx: &egui::Context,
         wt: PathBuf,
         preset: Option<String>,
         prompt: Option<String>,
-        resume: bool,
-        reuse: Option<(u64, String)>,
+        paused: Option<Paused>,
     ) -> Option<u64> {
         let p = preset.as_deref().and_then(|n| self.cfg.agent(n)).cloned();
         let kind = if p.as_ref().is_some_and(|p| !p.command.trim().is_empty()) { Kind::Agent } else { Kind::Shell };
+        let mut chat = None;
         let command = p.as_ref().and_then(|p| {
-            if resume && !p.resume_command.trim().is_empty() {
-                return Some(resume_or_fresh(&p.resume_command, &p.command, &wt));
+            if let Some(a) = paused.as_ref().filter(|_| !p.resume_command.trim().is_empty()) {
+                let which = self.which_chat(a, &p.command);
+                if let Which::Chat(c) = which {
+                    chat = Some(c.to_string());
+                }
+                return Some(resume::command(&p.resume_command, &p.command, &wt, which));
             }
             match prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(pr) if !p.prompt_template.trim().is_empty() => Some(p.prompt_template.replace("{prompt}", &shell_quote(pr))),
@@ -339,7 +349,7 @@ impl App {
             }
         });
         let name = preset.clone().unwrap_or_else(|| "Shell".into());
-        let (id, title) = reuse.unwrap_or_else(|| {
+        let (id, title) = paused.map(|p| (p.id, p.title)).unwrap_or_else(|| {
             let same = self.terms.iter().filter(|t| t.wt == wt && t.title.starts_with(&name)).count()
                 + self.paused.iter().filter(|t| t.wt == wt && t.title.starts_with(&name)).count();
             let title = if same == 0 { name.clone() } else { format!("{name} {}", same + 1) };
@@ -359,7 +369,8 @@ impl App {
             scrollback: self.cfg.scrollback,
         };
         match Terminal::spawn(spec, ctx.clone()) {
-            Ok(t) => {
+            Ok(mut t) => {
+                t.chat = chat;
                 self.terms.push(t);
                 self.active.insert(wt, id);
                 self.focus = Some(id);
@@ -371,6 +382,47 @@ impl App {
                 None
             }
         }
+    }
+
+    /// The chat to reopen a paused agent in, never one that another agent has open.
+    fn which_chat<'a>(&self, a: &'a Paused, command: &str) -> Which<'a> {
+        let cli = resume::cli(command);
+        let taken = a.chat.is_some() && self.terms.iter().any(|t| t.chat == a.chat && !t.is_exited());
+        let shared = self
+            .terms
+            .iter()
+            .filter(|t| t.kind == Kind::Agent && !t.is_exited())
+            .map(|t| (t.id, &t.wt, &t.preset))
+            .chain(self.paused.iter().map(|p| (p.id, &p.wt, &p.preset)))
+            .filter(|(id, wt, _)| *id != a.id && **wt == a.wt)
+            .any(|(_, _, preset)| preset.as_deref().and_then(|n| self.cfg.agent(n)).is_some_and(|p| resume::cli(&p.command) == cli));
+        resume::which(a.chat.as_deref(), taken, shared)
+    }
+
+    /// Keep track of which chat each agent is in: it changes with `/clear` and `/resume`.
+    fn track_chats(&mut self, ctx: &egui::Context) {
+        let now = now_ms();
+        if now.saturating_sub(self.last_chat_scan) < 3_000 {
+            return;
+        }
+        self.last_chat_scan = now;
+        let agents: Vec<(u64, u32)> =
+            self.terms.iter().filter(|t| t.kind == Kind::Agent && !t.is_exited()).filter_map(|t| Some((t.id, t.pid()?))).collect();
+        if agents.is_empty() {
+            return;
+        }
+        let (watch, tx, ctx) = (self.chats.clone(), self.tx.clone(), ctx.clone());
+        let known: HashMap<u64, Option<String>> = self.terms.iter().map(|t| (t.id, t.chat.clone())).collect();
+        std::thread::spawn(move || {
+            // skip this round if the last one is still going
+            let Ok(mut watch) = watch.try_lock() else { return };
+            let mut found = watch.scan(&agents);
+            found.retain(|(id, chat)| known.get(id).is_some_and(|k| k.as_ref() != Some(chat)));
+            if !found.is_empty() {
+                let _ = tx.send(GitMsg::Chats(found));
+                ctx.request_repaint();
+            }
+        });
     }
 
     /// Every terminal, running or paused, in any of a project's worktrees.
@@ -415,7 +467,7 @@ impl App {
         if let Some(i) = self.terms.iter().position(|t| t.id == id) {
             let mut t = self.terms.remove(i);
             t.kill();
-            self.paused.push(Paused { id, wt: t.wt.clone(), preset: t.preset.clone(), title: t.title.clone() });
+            self.paused.push(Paused { id, wt: t.wt.clone(), preset: t.preset.clone(), title: t.title.clone(), chat: t.chat.clone() });
             self.save_session();
         }
     }
@@ -423,7 +475,7 @@ impl App {
     pub fn resume(&mut self, ctx: &egui::Context, id: u64) -> bool {
         let Some(i) = self.paused.iter().position(|p| p.id == id) else { return false };
         let p = self.paused.remove(i);
-        self.spawn_term(ctx, p.wt, p.preset, None, true, Some((p.id, p.title))).is_some()
+        self.spawn_term(ctx, p.wt.clone(), p.preset.clone(), None, Some(p)).is_some()
     }
 
     fn select(&mut self, ctx: &egui::Context, repo: PathBuf, wt: PathBuf) {
@@ -450,12 +502,13 @@ impl App {
             .terms
             .iter()
             .filter(|t| t.kind == Kind::Agent && !t.is_exited()) // shells aren't agents: they aren't brought back
-            .map(|t| SavedAgent { wt: t.wt.clone(), preset: t.preset.clone(), title: t.title.clone(), pinned: self.pinned.contains(&t.id) })
+            .map(|t| SavedAgent { wt: t.wt.clone(), preset: t.preset.clone(), title: t.title.clone(), chat: t.chat.clone(), pinned: self.pinned.contains(&t.id) })
             .collect();
         agents.extend(self.paused.iter().map(|p| SavedAgent {
             wt: p.wt.clone(),
             preset: p.preset.clone(),
             title: p.title.clone(),
+            chat: p.chat.clone(),
             pinned: self.pinned.contains(&p.id),
         }));
         Session { agents, selected: self.selected.clone() }.save();
@@ -486,7 +539,7 @@ impl App {
         let marker = dir.join(".started");
         let resume = head::resume_command(&harness);
         let command =
-            if marker.exists() && !resume.is_empty() { resume_or_fresh(resume, &harness, &dir) } else { harness.clone() };
+            if marker.exists() && !resume.is_empty() { resume::command(resume, &harness, &dir, Which::Latest) } else { harness.clone() };
         let _ = std::fs::write(&marker, "");
         let id = self.new_id();
         let spec = SpawnSpec {
@@ -578,7 +631,7 @@ impl App {
                     git::list_worktrees(repo.clone(), self.tx.clone(), ctx.clone());
                     self.select(ctx, repo, path.clone());
                     self.toast(format!("Created worktree {}", views::pretty_path(&path)), false);
-                    let id = launch.and_then(|(preset, prompt)| self.spawn_term(ctx, path.clone(), Some(preset), Some(prompt), false, None));
+                    let id = launch.and_then(|(preset, prompt)| self.spawn_term(ctx, path.clone(), Some(preset), Some(prompt), None));
                     if let Some(r) = reply {
                         let _ = r.send(match id {
                             Some(id) => format!("started {id} in {}", path.display()),
@@ -616,6 +669,14 @@ impl App {
                     }
                 }
                 GitMsg::Harnesses(h) => self.harnesses = Some(h),
+                GitMsg::Chats(found) => {
+                    for (id, chat) in found {
+                        if let Some(t) = self.terms.iter_mut().find(|t| t.id == id) {
+                            t.chat = Some(chat);
+                        }
+                    }
+                    self.save_session();
+                }
                 GitMsg::PauseCheck { id, busy } => {
                     self.pause_checking.remove(&id);
                     let still_idle = self
@@ -727,16 +788,17 @@ impl App {
             self.head_id = h.head_id;
             self.outbox = h.outbox;
             self.unreported = h.unreported.into();
-            self.paused = h.paused.into_iter().map(|p| Paused { id: p.id, wt: p.wt, preset: p.preset, title: p.title }).collect();
+            self.paused = h.paused.into_iter().map(|p| Paused { id: p.id, wt: p.wt, preset: p.preset, title: p.title, chat: p.chat }).collect();
             for t in h.terms {
-                let (id, wt, preset, title, agent) = (t.id, t.wt.clone(), t.preset.clone(), t.title.clone(), t.kind == "agent");
+                let (id, wt, preset, title, chat, agent) =
+                    (t.id, t.wt.clone(), t.preset.clone(), t.title.clone(), t.chat.clone(), t.kind == "agent");
                 match Terminal::adopt(t, self.cfg.scrollback, ctx.clone()) {
                     Ok(t) => {
                         self.grid = t.grid();
                         self.terms.push(t);
                     }
                     // couldn't be kept: an agent can still pick up its conversation
-                    Err(_) if agent => self.paused.push(Paused { id, wt, preset, title }),
+                    Err(_) if agent => self.paused.push(Paused { id, wt, preset, title, chat }),
                     Err(_) => {}
                 }
             }
@@ -770,7 +832,7 @@ impl App {
             paused: self
                 .paused
                 .iter()
-                .map(|p| crate::handover::PausedState { id: p.id, wt: p.wt.clone(), preset: p.preset.clone(), title: p.title.clone() })
+                .map(|p| crate::handover::PausedState { id: p.id, wt: p.wt.clone(), preset: p.preset.clone(), title: p.title.clone(), chat: p.chat.clone() })
                 .collect(),
             pinned: self.pinned.clone(),
             active: self.active.iter().map(|(w, id)| (w.clone(), *id)).collect(),
@@ -989,7 +1051,7 @@ impl App {
                     }
                 }
                 Action::NewTerm { wt, preset, prompt } => {
-                    self.spawn_term(ctx, wt, preset, prompt, false, None);
+                    self.spawn_term(ctx, wt, preset, prompt, None);
                 }
                 Action::CloseTerm(id) => self.close_term(id),
                 Action::Activate(wt, id) => {
@@ -1317,7 +1379,7 @@ impl App {
         // a branch that already has a worktree: start there
         let existing = branch.as_ref().and_then(|b| self.worktrees.get(&repo).and_then(|l| l.iter().find(|w| &w.branch == b)).map(|w| w.path.clone()));
         if let Some(wt) = existing {
-            return Some(match self.spawn_term(ctx, wt.clone(), Some(preset), task, false, None) {
+            return Some(match self.spawn_term(ctx, wt.clone(), Some(preset), task, None) {
                 Some(id) => format!("started {id} in {}", wt.display()),
                 None => "error: could not start the agent".into(),
             });
@@ -1333,7 +1395,7 @@ impl App {
                 );
                 None
             }
-            None => Some(match self.spawn_term(ctx, repo.clone(), Some(preset), task, false, None) {
+            None => Some(match self.spawn_term(ctx, repo.clone(), Some(preset), task, None) {
                 Some(id) => format!("started {id} in {}", repo.display()),
                 None => "error: could not start the agent".into(),
             }),
@@ -1376,6 +1438,7 @@ impl eframe::App for App {
 
         self.window_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         self.track_attention(ctx);
+        self.track_chats(ctx);
         self.auto_pause();
         self.deliver();
         self.restart_when_ready();
@@ -1500,46 +1563,6 @@ fn key_bytes(name: &str) -> Option<Vec<u8>> {
         k if k.chars().count() == 1 => k.as_bytes().to_vec(),
         _ => return None,
     })
-}
-
-/// The command that reopens an agent's last conversation, falling back to a fresh session when
-/// there is none to continue (e.g. the agent was opened but never sent a message).
-fn resume_or_fresh(resume: &str, fresh: &str, cwd: &Path) -> String {
-    if fresh.trim().is_empty() || resume.trim() == fresh.trim() {
-        return resume.to_string();
-    }
-    // Claude Code keeps conversations in ~/.claude/projects/<cwd, non-alphanumerics as '-'>.
-    if fresh.split_whitespace().next() == Some("claude") {
-        let key: String = cwd.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
-        let has_conversation = dirs::home_dir()
-            .map(|h| h.join(".claude").join("projects").join(key))
-            .and_then(|d| std::fs::read_dir(d).ok())
-            .is_some_and(|mut it| it.any(|e| e.is_ok_and(|e| e.path().extension().is_some_and(|x| x == "jsonl"))));
-        if !has_conversation {
-            return fresh.to_string();
-        }
-    }
-    if cfg!(windows) {
-        format!("{resume}; if (-not $?) {{ {fresh} }}")
-    } else {
-        format!("{resume} || {fresh}")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::resume_or_fresh;
-    use std::path::Path;
-
-    #[test]
-    fn resume_falls_back_to_fresh() {
-        let cwd = Path::new("/nonexistent/jetboost-test/head");
-        // no saved Claude conversation for this folder: start fresh
-        assert_eq!(resume_or_fresh("claude --continue", "claude", cwd), "claude");
-        // other agents: try to resume, start fresh if that fails
-        let codex = resume_or_fresh("codex resume --last", "codex", cwd);
-        assert!(codex.starts_with("codex resume --last") && codex.ends_with("codex }") || codex == "codex resume --last || codex");
-    }
 }
 
 #[derive(Clone, Copy, PartialEq)]

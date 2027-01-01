@@ -15,6 +15,7 @@ pub struct TermState {
     pub id: u64,
     pub wt: PathBuf,
     pub title: String,
+    pub chat: Option<String>,
     pub preset: Option<String>,
     /// "agent", "shell" or "head"
     pub kind: String,
@@ -37,6 +38,7 @@ pub struct PausedState {
     pub wt: PathBuf,
     pub preset: Option<String>,
     pub title: String,
+    pub chat: Option<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]

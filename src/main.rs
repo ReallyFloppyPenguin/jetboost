@@ -12,6 +12,7 @@ mod head;
 mod notify;
 mod pick;
 mod procs;
+mod resume;
 mod session;
 mod term;
 mod update;
